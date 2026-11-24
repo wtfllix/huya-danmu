@@ -33,7 +33,7 @@ docker compose up -d --build
 docker compose logs -f app
 ```
 
-打开 `http://服务器地址:3000`。若配置了 `ADMIN_API_TOKEN`，点击页面右上角“访问令牌”输入令牌。
+打开 `http://服务器地址:3000`，点击页面右上角“访问令牌”输入管理员令牌。
 
 停止服务不会删除数据：
 
@@ -71,7 +71,8 @@ Compose 创建三个持久卷：
 | --- | --- | --- |
 | `DATABASE_URL` | 本机 PostgreSQL | 数据库连接串 |
 | `HUYA_ROOM_ID` | 空 | 首次启动自动添加的虎牙房间号 |
-| `ADMIN_API_TOKEN` | 空 | API 管理令牌；公网部署必须设置 |
+| `ADMIN_API_TOKEN` | 空 | API 管理令牌。生产环境留空时管理 API 拒绝访问 |
+| `DANMU_READONLY_API_TOKEN` | 空 | 可选审计凭证。仅允许 GET 历史弹幕和高频统计，须与管理令牌不同 |
 | `ALERT_WEBHOOK_URL` | 空 | 磁盘水位变化时接收 JSON 的 Webhook |
 | `LIVE_POLL_INTERVAL_SECONDS` | `60` | 开播状态检测间隔，最小 15 秒 |
 | `OFFLINE_CONFIRMATIONS` | `2` | 确认下播所需连续离线次数 |
@@ -99,6 +100,7 @@ GET    /api/v1/rooms/:id/messages.csv
 GET    /api/v1/analytics/message-counts
 GET    /api/v1/analytics/top-messages
 GET    /api/v1/analytics/realtime-top-messages
+GET    /api/v1/analytics/audit-frequency
 POST   /api/v1/analytics/rebuild
 
 GET    /api/v1/system/storage
@@ -111,11 +113,13 @@ GET    /health/ready
 GET    /metrics
 ```
 
-配置令牌后，`/api/*` 请求需要：
+生产环境管理 API 使用以下请求头。
 
 ```text
 Authorization: Bearer <ADMIN_API_TOKEN>
 ```
+
+审计服务端可用 `Authorization: Bearer <DANMU_READONLY_API_TOKEN>` 调用 `GET /api/v1/rooms/:id/messages` 和 `GET /api/v1/analytics/audit-frequency`。两个接口在所有环境均要求有效凭证。使用监听器内部房间 UUID。历史接口支持 `keyword_mode=literal` 和 `time_precision=us`，高频接口支持当前 10 秒或 30 秒滚动窗口。参数、响应、分页和部署说明见[虎牙弹幕监听器审计接口开发交付报告](docs/AUDIT_DELIVERY_REPORT.md)。
 
 ### 当前平台直播状态
 

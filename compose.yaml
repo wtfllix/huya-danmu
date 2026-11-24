@@ -36,6 +36,7 @@ services:
       DATABASE_URL: postgres://huya:${POSTGRES_PASSWORD:-change-me}@postgres:5432/huya_danmu
       HUYA_ROOM_ID: ${HUYA_ROOM_ID:-}
       ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:-}
+      DANMU_READONLY_API_TOKEN: ${DANMU_READONLY_API_TOKEN:-}
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
       DATABASE_STORAGE_PATH: /postgres-data
       DATA_DIR: /app/data

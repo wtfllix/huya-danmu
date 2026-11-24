@@ -6,6 +6,7 @@ const { Pool } = require('pg')
 const QueryStream = require('pg-query-stream')
 const { normalizeContent, sha256 } = require('../utils')
 const { windowTopMessages } = require('./window-top-messages')
+const { auditFrequency } = require('./audit-frequency')
 const { PARTITION_NAME_PATTERN, dayBounds, messagePartitionName, parsePartitionName } = require('./partition')
 const { validIsoTime } = require('../services/live-status')
 
@@ -374,7 +375,7 @@ class Database {
     )
   }
 
-  async listMessages({ roomId, from, to, senderUid, keyword, cursorAt, cursorId, limit }) {
+  async listMessages({ roomId, from, to, senderUid, keyword, keywordMode, timePrecision, cursorAt, cursorId, limit }) {
     const values = [roomId]
     const where = ['room_id = $1']
     const add = (sql, value) => {
@@ -384,19 +385,29 @@ class Database {
     if (from) add('occurred_at >= ?', from)
     if (to) add('occurred_at < ?', to)
     if (senderUid) add('sender_uid = ?', senderUid)
-    if (keyword) add(`content ILIKE '%' || ? || '%'`, keyword)
+    if (keyword) {
+      const pattern = keywordMode === 'literal' ? keyword.replace(/[\\%_]/g, '\\$&') : keyword
+      add(`content ILIKE '%' || ? || '%' ESCAPE chr(92)`, pattern)
+    }
     if (cursorAt && cursorId) {
       values.push(cursorAt, cursorId)
       where.push(`(occurred_at, ingest_id) < ($${values.length - 1}, $${values.length})`)
     }
     values.push(limit)
+    const occurredAt = timePrecision === 'us'
+      ? `to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS occurred_at`
+      : 'occurred_at'
     const { rows } = await this.query(
-      `SELECT ingest_id, room_id, session_id, occurred_at, received_at, sender_uid, sender_name, content
+      `SELECT ingest_id, room_id, session_id, ${occurredAt}, received_at, sender_uid, sender_name, content
        FROM danmu_messages WHERE ${where.join(' AND ')}
-       ORDER BY occurred_at DESC, ingest_id DESC LIMIT $${values.length}`,
+       ORDER BY danmu_messages.occurred_at DESC, ingest_id DESC LIMIT $${values.length}`,
       values
     )
     return rows
+  }
+
+  auditFrequency(params) {
+    return auditFrequency(this, params)
   }
 
   async messageCsvStream({ roomId, from, to, senderUid, keyword }) {

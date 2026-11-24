@@ -1,20 +1,32 @@
 const path = require('node:path')
+const { createHash, timingSafeEqual } = require('node:crypto')
 const Fastify = require('fastify')
 const fastifyStatic = require('@fastify/static')
 const { clampLimit, parseDate } = require('./utils')
 const { parseWindowQuery, createWindowTopService } = require('./services/window-top-service')
 const { RealtimeEventBus } = require('./services/realtime-event-bus')
 const { roomLiveStatus } = require('./services/live-status')
+const { parseAuditFrequencyQuery, createAuditFrequencyService } = require('./services/audit-frequency')
 
 const REALTIME_TOP_CACHE_TTL_MS = 5_000
+const HISTORY_ROUTE = '/api/v1/rooms/:id/messages'
+const AUDIT_FREQUENCY_ROUTE = '/api/v1/analytics/audit-frequency'
+const AUDIT_READ_ROUTES = new Set([HISTORY_ROUTE, AUDIT_FREQUENCY_ROUTE])
+const tokenDigest = token => createHash('sha256').update(token).digest()
 
 function buildApp({ config, database, detector, supervisor, spool, storage, archives, eventBus, loggerOptions } = {}) {
+  const adminToken = config.apiToken?.trim()
+  const readonlyToken = config.readonlyApiToken?.trim()
+  if (adminToken && adminToken === readonlyToken) throw new Error('管理令牌和只读令牌必须不同')
+  const adminDigest = adminToken ? tokenDigest(adminToken) : null
+  const readonlyDigest = readonlyToken ? tokenDigest(readonlyToken) : null
   const app = Fastify({ logger: loggerOptions || { level: config.logLevel } })
   const realtimeEventBus = eventBus || new RealtimeEventBus({ ringSize: config.realtimeRingSize || 3000 })
   const realtimeTopCache = new Map()
   const realtimeTopPending = new Map()
   const sessionTopCache = new Map()
   const getWindowTop = createWindowTopService(database)
+  const getAuditFrequency = createAuditFrequencyService(database)
 
   function analyticsError(message, code = 'INVALID_PARAMETER', statusCode = 400) {
     return Object.assign(new Error(message), { code, statusCode })
@@ -68,6 +80,7 @@ function buildApp({ config, database, detector, supervisor, spool, storage, arch
   const enforceRealtimeTopRateLimit = createRateLimiter(60)
   const enforceSessionTopRateLimit = createRateLimiter(60)
   const enforceWindowTopRateLimit = createRateLimiter(6)
+  const enforceAuditFrequencyRateLimit = createRateLimiter(360)
 
   function setCacheEntry(cache, key, value, ttlMs) {
     if (cache.size >= 200) cache.delete(cache.keys().next().value)
@@ -80,10 +93,16 @@ function buildApp({ config, database, detector, supervisor, spool, storage, arch
   })
 
   app.addHook('onRequest', async request => {
-    if (!request.url.startsWith('/api/')) return
-    if (!config.apiToken) return
-    const token = request.headers.authorization?.replace(/^Bearer\s+/i, '')
-    if (token !== config.apiToken) throw Object.assign(new Error('未授权'), { statusCode: 401 })
+    const route = request.routeOptions.url
+    if (!route?.startsWith('/api/') && !request.url.startsWith('/api/')) return
+    const auditRoute = AUDIT_READ_ROUTES.has(route)
+    if (!adminDigest && !readonlyDigest && config.env !== 'production' && !auditRoute) return
+    const authorization = request.headers.authorization || ''
+    const digest = tokenDigest(authorization.replace(/^Bearer\s+/i, ''))
+    if (adminDigest && timingSafeEqual(digest, adminDigest)) return
+    if (readonlyDigest && timingSafeEqual(digest, readonlyDigest) && /^Bearer\s+/i.test(authorization) &&
+        request.method === 'GET' && auditRoute) return
+    throw Object.assign(new Error('未授权'), { statusCode: 401 })
   })
 
   app.setErrorHandler((error, request, reply) => {
@@ -193,15 +212,34 @@ function buildApp({ config, database, detector, supervisor, spool, storage, arch
     return database.listSessions(request.params.id, clampLimit(request.query.limit, 50, 200))
   })
 
-  app.get('/api/v1/rooms/:id/messages', async request => {
+  app.get(HISTORY_ROUTE, async (request, reply) => {
     const query = request.query
+    const { keyword_mode: keywordMode = 'like', time_precision: timePrecision = 'ms' } = query
+    if (!['like', 'literal'].includes(keywordMode) || !['ms', 'us'].includes(timePrecision)) {
+      throw analyticsError('keyword_mode 只支持 like 或 literal，time_precision 只支持 ms 或 us')
+    }
+    if (keywordMode === 'literal' && query.keyword !== undefined && typeof query.keyword !== 'string') {
+      throw analyticsError('keyword 必须是单个字符串')
+    }
+    const historyTime = name => {
+      if (!query[name]) return null
+      const date = parseDate(query[name], name)
+      if (timePrecision === 'ms') return date
+      const match = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.(\d{1,6}))?(?:Z|[+-]\d{2}:\d{2})$/i.exec(query[name])
+      if (!match) throw analyticsError(`${name} 必须是带时区且最多六位小数的 ISO 8601 时间`)
+      const microseconds = (match[1] || '').padEnd(6, '0').slice(3)
+      return date.toISOString().replace(/Z$/, `${microseconds}Z`)
+    }
+    reply.header('Cache-Control', 'no-store')
     return database.listMessages({
       roomId: request.params.id,
-      from: query.from ? parseDate(query.from, 'from') : null,
-      to: query.to ? parseDate(query.to, 'to') : null,
+      from: historyTime('from'),
+      to: historyTime('to'),
       senderUid: query.sender_uid || null,
       keyword: query.keyword || null,
-      cursorAt: query.cursor_at ? parseDate(query.cursor_at, 'cursor_at') : null,
+      keywordMode,
+      timePrecision,
+      cursorAt: historyTime('cursor_at'),
       cursorId: query.cursor_id || null,
       limit: clampLimit(query.limit, 100, 500)
     })
@@ -311,6 +349,12 @@ function buildApp({ config, database, detector, supervisor, spool, storage, arch
     const params = parseWindowQuery(request.query)
     reply.header('Cache-Control', 'no-store')
     return getWindowTop(params, request.log)
+  })
+
+  app.get(AUDIT_FREQUENCY_ROUTE, async (request, reply) => {
+    reply.header('Cache-Control', 'no-store')
+    enforceAuditFrequencyRateLimit(request.ip)
+    return getAuditFrequency(parseAuditFrequencyQuery(request.query), request.log)
   })
 
   app.get('/api/v1/analytics/realtime-top-messages', async request => {

@@ -339,6 +339,6 @@ data: {"id":"evt_01J...","session_id":"9f7c...","occurred_at":"2026-09-01T20:15:
 
 ## 6. 当前实现与本提案的差异
 
-当前仓库只有受 `ADMIN_API_TOKEN` 保护的 `/api/v1/*` 管理接口，尚无 `/api/public/v1/*`。现有管理接口可读取房间、场次、原始弹幕、分钟趋势和每日排行，但会暴露内部字段，不应直接提供给公开网站。
+当前部署 API 使用 `/api/v1/*`。管理接口由 `ADMIN_API_TOKEN` 保护，包含房间、场次、原始弹幕、分钟趋势和每日排行等内部数据。审计服务端可以持 `DANMU_READONLY_API_TOKEN` 读取历史弹幕和当前高频统计。审计接口见[交付报告](AUDIT_DELIVERY_REPORT.md)。本目录提出的 `/api/public/v1/*` 仍属于设计草案。
 
 阶段 A 实施时应优先落地 `/live`、`/summary`、`/message-counts`、`/top-messages`、`/messages` 和 `/sessions`，并通过独立序列化层过滤字段。`/stream`、关键词、短语、突发词和梗生命周期分别属于后续阶段。

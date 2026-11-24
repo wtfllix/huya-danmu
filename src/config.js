@@ -37,6 +37,7 @@ function loadConfig() {
     databaseUrl: process.env.DATABASE_URL || 'postgres://huya:huya@127.0.0.1:5432/huya_danmu',
     databaseSsl: boolean('DATABASE_SSL'),
     apiToken: process.env.ADMIN_API_TOKEN || '',
+    readonlyApiToken: process.env.DANMU_READONLY_API_TOKEN || '',
     alertWebhookUrl: process.env.ALERT_WEBHOOK_URL || '',
     initialRoomId: process.env.HUYA_ROOM_ID || '',
     pollIntervalMs: integer('LIVE_POLL_INTERVAL_SECONDS', 60, 15) * 1000,
