@@ -375,9 +375,11 @@ class Database {
     )
   }
 
-  async listMessages({ roomId, from, to, senderUid, keyword, keywordMode, timePrecision, cursorAt, cursorId, limit }) {
+  async listMessages({ roomId, from, to, senderUid, keyword, keywordMode, timePrecision, order, cursorAt, cursorId, limit }) {
     const values = [roomId]
     const where = ['room_id = $1']
+    const ascending = order === 'asc'
+    const direction = ascending ? 'ASC' : 'DESC'
     const add = (sql, value) => {
       values.push(value)
       where.push(sql.replace('?', `$${values.length}`))
@@ -391,7 +393,7 @@ class Database {
     }
     if (cursorAt && cursorId) {
       values.push(cursorAt, cursorId)
-      where.push(`(occurred_at, ingest_id) < ($${values.length - 1}, $${values.length})`)
+      where.push(`(occurred_at, ingest_id) ${ascending ? '>' : '<'} ($${values.length - 1}, $${values.length})`)
     }
     values.push(limit)
     const occurredAt = timePrecision === 'us'
@@ -400,7 +402,7 @@ class Database {
     const { rows } = await this.query(
       `SELECT ingest_id, room_id, session_id, ${occurredAt}, received_at, sender_uid, sender_name, content
        FROM danmu_messages WHERE ${where.join(' AND ')}
-       ORDER BY danmu_messages.occurred_at DESC, ingest_id DESC LIMIT $${values.length}`,
+       ORDER BY danmu_messages.occurred_at ${direction}, ingest_id ${direction} LIMIT $${values.length}`,
       values
     )
     return rows

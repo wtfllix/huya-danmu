@@ -102,6 +102,14 @@ test('PostgreSQL history filters, compatibility modes, precision and stable pagi
   }
   assert.deepEqual(await request(cursor), [])
   assert.deepEqual(ids(results), [high, low, backslash, plain, bothExtra])
+  const ascending = { order: 'asc', time_precision: 'us', limit: '1' }
+  for (const expected of [bothExtra, plain, backslash, low, high]) {
+    const page = await request(ascending)
+    assert.deepEqual(ids(page), [expected])
+    ascending.cursor_at = page[0].occurred_at
+    ascending.cursor_id = page[0].ingest_id
+  }
+  assert.deepEqual(await request(ascending), [])
   assert.ok(!ids(results).includes(other))
   assert.deepEqual(results[0], { ingest_id: high, room_id: ROOM, session_id: null, sender_uid: LARGE_UID,
     sender_name: '', content: 'MiXeD 100%!', occurred_at: timestamp, received_at: '2026-11-24T00:00:10.123Z' })

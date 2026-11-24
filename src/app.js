@@ -230,13 +230,14 @@ function buildApp({ config, database, detector, supervisor, spool, storage, arch
 
   app.get(HISTORY_ROUTE, auditLogging, async (request, reply) => {
     const query = request.query
-    const { keyword_mode: keywordMode = 'like', time_precision: timePrecision = 'ms' } = query
+    const { keyword_mode: keywordMode = 'like', time_precision: timePrecision = 'ms', order = 'desc' } = query
     if (!['like', 'literal'].includes(keywordMode) || !['ms', 'us'].includes(timePrecision)) {
       throw analyticsError('keyword_mode 只支持 like 或 literal，time_precision 只支持 ms 或 us')
     }
     if (keywordMode === 'literal' && query.keyword !== undefined && typeof query.keyword !== 'string') {
       throw analyticsError('keyword 必须是单个字符串')
     }
+    if (!['asc', 'desc'].includes(order)) throw analyticsError('order 只支持 asc 或 desc')
     const historyTime = name => {
       if (!query[name]) return null
       const date = parseDate(query[name], name)
@@ -247,6 +248,7 @@ function buildApp({ config, database, detector, supervisor, spool, storage, arch
       return date.toISOString().replace(/Z$/, `${microseconds}Z`)
     }
     reply.header('Cache-Control', 'no-store')
+    reply.header('X-Danmu-History-Order', order)
     return database.listMessages({
       roomId: request.params.id,
       from: historyTime('from'),
@@ -255,6 +257,7 @@ function buildApp({ config, database, detector, supervisor, spool, storage, arch
       keyword: query.keyword || null,
       keywordMode,
       timePrecision,
+      order,
       cursorAt: historyTime('cursor_at'),
       cursorId: query.cursor_id || null,
       limit: clampLimit(query.limit, 100, 500)
