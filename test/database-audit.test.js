@@ -53,7 +53,7 @@ test('audit DB sets a transaction-local timeout and releases the client after fa
 })
 
 test('PostgreSQL history filters, compatibility modes, precision and stable pagination', { skip: !PGLITE }, async t => {
-  const { database, add } = await fixture(t)
+  const { pg, database, add } = await fixture(t)
   await database.ensureMessagePartition(TIME)
   const timestamp = '2026-11-24T00:00:10.123456Z'
   const high = 'ffffffff-ffff-ffff-ffff-ffffffffffff'
@@ -81,6 +81,10 @@ test('PostgreSQL history filters, compatibility modes, precision and stable pagi
   assert.deepEqual(ids(await request({ sender_uid: LARGE_UID })), [percent, underscore, backslash])
   assert.deepEqual(ids(await request({ keyword: 'mixED' })), [percent, underscore, plain, bothExtra])
   assert.deepEqual(ids(await request({ sender_uid: LARGE_UID, keyword: 'mixED' })), [percent, underscore])
+  await pg.query('UPDATE danmu_messages SET sender_name = $1 WHERE ingest_id = $2', ['MiXeD_%昵称', percent])
+  assert.deepEqual(ids(await request({ sender_name: 'mixed_', sender_uid: LARGE_UID, keyword: 'mixED' })), [percent])
+  assert.deepEqual(ids(await request({ sender_name: '%昵称' })), [percent])
+  assert.deepEqual(await request({ sender_name: 'mixedX' }), [])
   assert.deepEqual(ids(await request({ keyword: '100%' })), [percent, plain, bothExtra])
   for (const [keyword, expected] of [['%', percent], ['_', underscore], ['\\', backslash]]) {
     assert.deepEqual(ids(await request({ keyword, keyword_mode: 'literal' })), [expected])
@@ -112,7 +116,7 @@ test('PostgreSQL history filters, compatibility modes, precision and stable pagi
   assert.deepEqual(await request(ascending), [])
   assert.ok(!ids(results).includes(other))
   assert.deepEqual(results[0], { ingest_id: high, room_id: ROOM, session_id: null, sender_uid: LARGE_UID,
-    sender_name: '', content: 'MiXeD 100%!', occurred_at: timestamp, received_at: '2026-11-24T00:00:10.123Z' })
+    sender_name: 'MiXeD_%昵称', content: 'MiXeD 100%!', occurred_at: timestamp, received_at: '2026-11-24T00:00:10.123Z' })
 
   const later = '2026-11-24T00:00:11.123Z'
   await add(later, LARGE_UID, 'later', high)

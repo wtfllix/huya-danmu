@@ -238,6 +238,11 @@ function buildApp({ config, database, detector, supervisor, spool, storage, arch
       throw analyticsError('keyword 必须是单个字符串')
     }
     if (!['asc', 'desc'].includes(order)) throw analyticsError('order 只支持 asc 或 desc')
+    const senderName = query.sender_name
+    if (senderName !== undefined &&
+        (typeof senderName !== 'string' || senderName.length > 128 || senderName.includes('\0'))) {
+      throw analyticsError('sender_name 必须是最多 128 个字符的字符串')
+    }
     const historyTime = name => {
       if (!query[name]) return null
       const date = parseDate(query[name], name)
@@ -249,11 +254,13 @@ function buildApp({ config, database, detector, supervisor, spool, storage, arch
     }
     reply.header('Cache-Control', 'no-store')
     reply.header('X-Danmu-History-Order', order)
+    if (senderName) reply.header('X-Danmu-History-Name-Filter', 'literal')
     return database.listMessages({
       roomId: request.params.id,
       from: historyTime('from'),
       to: historyTime('to'),
       senderUid: query.sender_uid || null,
+      senderName,
       keyword: query.keyword || null,
       keywordMode,
       timePrecision,

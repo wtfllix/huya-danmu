@@ -375,7 +375,7 @@ class Database {
     )
   }
 
-  async listMessages({ roomId, from, to, senderUid, keyword, keywordMode, timePrecision, order, cursorAt, cursorId, limit }) {
+  async listMessages({ roomId, from, to, senderUid, senderName, keyword, keywordMode, timePrecision, order, cursorAt, cursorId, limit }) {
     const values = [roomId]
     const where = ['room_id = $1']
     const ascending = order === 'asc'
@@ -387,6 +387,7 @@ class Database {
     if (from) add('occurred_at >= ?', from)
     if (to) add('occurred_at < ?', to)
     if (senderUid) add('sender_uid = ?', senderUid)
+    if (senderName) add(`sender_name ILIKE '%' || ? || '%' ESCAPE chr(92)`, senderName.replace(/[\\%_]/g, '\\$&'))
     if (keyword) {
       const pattern = keywordMode === 'literal' ? keyword.replace(/[\\%_]/g, '\\$&') : keyword
       add(`content ILIKE '%' || ? || '%' ESCAPE chr(92)`, pattern)
