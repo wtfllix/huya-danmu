@@ -12,6 +12,18 @@ const REALTIME_TOP_CACHE_TTL_MS = 5_000
 const HISTORY_ROUTE = '/api/v1/rooms/:id/messages'
 const AUDIT_FREQUENCY_ROUTE = '/api/v1/analytics/audit-frequency'
 const AUDIT_READ_ROUTES = new Set([HISTORY_ROUTE, AUDIT_FREQUENCY_ROUTE])
+const auditLogging = {
+  logSerializers: {
+    req(request) {
+      return {
+        method: request.method,
+        url: request.routeOptions.url,
+        host: request.host,
+        remoteAddress: request.ip
+      }
+    }
+  }
+}
 const tokenDigest = token => createHash('sha256').update(token).digest()
 
 function buildApp({ config, database, detector, supervisor, spool, storage, archives, eventBus, loggerOptions } = {}) {
@@ -107,7 +119,11 @@ function buildApp({ config, database, detector, supervisor, spool, storage, arch
 
   app.setErrorHandler((error, request, reply) => {
     const statusCode = error.statusCode || (error.code === '23505' ? 409 : 500)
-    if (statusCode >= 500) request.log.error({ err: error }, '请求处理失败')
+    if (statusCode >= 500) {
+      const auditRoute = AUDIT_READ_ROUTES.has(request.routeOptions.url)
+      const fields = auditRoute ? { statusCode, route: request.routeOptions.url } : { err: error }
+      request.log.error(fields, '请求处理失败')
+    }
     if (statusCode === 429) reply.header('Retry-After', error.retryAfter || 60)
     reply.code(statusCode).send({ error: error.message, code: error.code || 'REQUEST_FAILED' })
   })
@@ -212,7 +228,7 @@ function buildApp({ config, database, detector, supervisor, spool, storage, arch
     return database.listSessions(request.params.id, clampLimit(request.query.limit, 50, 200))
   })
 
-  app.get(HISTORY_ROUTE, async (request, reply) => {
+  app.get(HISTORY_ROUTE, auditLogging, async (request, reply) => {
     const query = request.query
     const { keyword_mode: keywordMode = 'like', time_precision: timePrecision = 'ms' } = query
     if (!['like', 'literal'].includes(keywordMode) || !['ms', 'us'].includes(timePrecision)) {
@@ -351,10 +367,10 @@ function buildApp({ config, database, detector, supervisor, spool, storage, arch
     return getWindowTop(params, request.log)
   })
 
-  app.get(AUDIT_FREQUENCY_ROUTE, async (request, reply) => {
+  app.get(AUDIT_FREQUENCY_ROUTE, auditLogging, async (request, reply) => {
     reply.header('Cache-Control', 'no-store')
     enforceAuditFrequencyRateLimit(request.ip)
-    return getAuditFrequency(parseAuditFrequencyQuery(request.query), request.log)
+    return getAuditFrequency(parseAuditFrequencyQuery(request.query))
   })
 
   app.get('/api/v1/analytics/realtime-top-messages', async request => {

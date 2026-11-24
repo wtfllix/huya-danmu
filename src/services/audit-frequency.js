@@ -29,7 +29,7 @@ function parseAuditFrequencyQuery(query) {
 function createAuditFrequencyService(database) {
   const cache = new Map()
   const pending = new Map()
-  return async ({ roomId, window, threshold, limit }, log) => {
+  return async ({ roomId, window, threshold, limit }) => {
     if (!database.ready) throw auditError('数据源暂不可用', 'DATA_SOURCE_UNAVAILABLE', 503)
     const key = JSON.stringify([roomId, window, threshold, limit])
     const started = performance.now()
@@ -47,8 +47,7 @@ function createAuditFrequencyService(database) {
       let result
       try {
         result = await database.auditFrequency({ roomId, start, end, threshold, limit })
-      } catch (error) {
-        log.error({ err: error }, '高频统计查询失败')
+      } catch {
         throw auditError('高频统计查询失败', 'ANALYTICS_QUERY_FAILED', 503)
       }
       if (!result) throw auditError('房间不存在', 'ROOM_NOT_FOUND', 404)

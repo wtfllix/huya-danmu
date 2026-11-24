@@ -1,6 +1,7 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const { performance } = require('node:perf_hooks')
+const { Writable } = require('node:stream')
 const { buildApp } = require('../src/app')
 
 const ROOM = '11111111-1111-1111-1111-111111111111'
@@ -11,7 +12,7 @@ const URL = `${FREQUENCY}?room_id=${ROOM}`
 const EMPTY = { total_messages: 0, users_truncated: false, contents_truncated: false,
   high_frequency_users: [], high_frequency_contents: [] }
 
-function fixture(t, overrides = {}) {
+function fixture(t, overrides = {}, loggerOptions) {
   const calls = []
   const database = {
     ready: true,
@@ -22,7 +23,7 @@ function fixture(t, overrides = {}) {
     auditFrequency: async params => { calls.push(params); return EMPTY }
   }
   const config = { env: 'production', logLevel: 'silent', apiToken: 'admin-test', readonlyApiToken: 'read-test', ...overrides }
-  const app = buildApp({ config, database, archives: { archiveDue: async () => ['done'] } })
+  const app = buildApp({ config, database, loggerOptions, archives: { archiveDue: async () => ['done'] } })
   t.after(() => app.close())
   const request = (url, token = 'read-test', options = {}) => app.inject({
     url, headers: token ? { authorization: `Bearer ${token}` } : {}, ...options
@@ -52,6 +53,39 @@ test('audit credentials are restricted by method and resolved route, and existin
     { method: 'POST', payload: { date: '2026-11-24' } })).statusCode, 200)
   assert.equal(calls.at(-1), '2026-11-24')
   assert.deepEqual((await request('/api/v1/system/archives/run', 'admin-test', { method: 'POST' })).json(), { results: ['done'] })
+})
+
+test('audit logs keep route and status without request query, bearer token or database detail', async t => {
+  const records = []
+  const stream = new Writable({
+    write(chunk, _encoding, callback) {
+      records.push(JSON.parse(chunk.toString()))
+      callback()
+    }
+  })
+  const { request, database } = fixture(t, {}, { level: 'info', stream })
+  const phrase = 'audit-private-keyword-fixture'
+  const uid = '9223372036854775807'
+  const detail = 'audit-private-database-detail-fixture'
+
+  assert.equal((await request(`${HISTORY}?keyword=${phrase}&sender_uid=${uid}`)).statusCode, 200)
+  assert.equal((await request(`${HISTORY}?keyword=${phrase}`, null)).statusCode, 401)
+  database.listMessages = async () => { throw new Error(detail) }
+  assert.equal((await request(`${HISTORY}?keyword=${phrase}`)).statusCode, 500)
+  database.auditFrequency = async () => { throw new Error(detail) }
+  assert.equal((await request(URL)).statusCode, 503)
+  assert.equal((await request('/api/v1/rooms?probe=non-audit-log', 'admin-test')).statusCode, 200)
+
+  const loggedUrls = records.filter(record => record.req).map(record => record.req.url)
+  assert.deepEqual(loggedUrls, [
+    '/api/v1/rooms/:id/messages', '/api/v1/rooms/:id/messages', '/api/v1/rooms/:id/messages',
+    FREQUENCY, '/api/v1/rooms?probe=non-audit-log'
+  ])
+  assert.deepEqual(records.filter(record => record.level === 50).map(record => record.statusCode), [500, 503])
+  const logs = JSON.stringify(records)
+  for (const privateValue of [phrase, uid, detail, ROOM, 'Bearer', 'read-test', 'admin-test']) {
+    assert.equal(logs.includes(privateValue), false)
+  }
 })
 
 test('empty tokens fail closed in production and audit never allows anonymous access', async t => {
