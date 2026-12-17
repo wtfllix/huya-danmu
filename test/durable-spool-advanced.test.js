@@ -132,3 +132,42 @@ test('spool respects backoff nextRetryAt during periodic drains', async t => {
   assert.ok(status.nextRetryAt !== null)
   await spool.stop({ drain: false })
 })
+
+test('failed pending rename keeps overflow recoverable across restart', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'huya-promote-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  const seen = []
+  const options = {
+    directory: dir, batchSize: 10, maxMemoryEvents: 2, flushMs: 60000,
+    logger: { warn() {}, error() {} },
+    processBatch: async batch => seen.push(...batch.map(event => event.ingestId))
+  }
+  const pendingTemp = path.join(dir, 'pending.ndjson.tmp')
+  const overflow = path.join(dir, 'overflow.ndjson')
+  const rows = [1, 2, 3].map(ingestId => JSON.stringify({ ingestId })).join('\n') + '\n'
+  await fs.writeFile(overflow, rows)
+  await fs.mkdir(pendingTemp)
+  await assert.rejects(new DurableSpool(options).start(), { code: 'EISDIR' })
+  assert.equal(await fs.readFile(overflow, 'utf8'), rows)
+  await fs.rmdir(pendingTemp)
+  const spool = new DurableSpool(options)
+  await spool.start()
+  await spool.stop()
+  assert.deepEqual(seen, [1, 2, 3])
+})
+
+test('bounds outstanding appends while the writer is blocked', async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'huya-busy-'))
+  t.after(() => fs.rm(directory, { recursive: true, force: true }))
+  const spool = new DurableSpool({ directory, maxMemoryEvents: 1, processBatch: async () => {} })
+  await spool.start()
+  const gate = Promise.withResolvers()
+  spool.writeChain = gate.promise
+  const first = spool.enqueue({ ingestId: '1' })
+  await assert.rejects(spool.enqueue({ ingestId: '2' }), { code: 'SPOOL_BUSY' })
+  gate.resolve()
+  await first
+  await spool.stop()
+  assert.equal(spool.metrics.rejected, 1)
+  assert.equal(spool.metrics.processed, 1)
+})

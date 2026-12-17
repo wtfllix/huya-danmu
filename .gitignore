@@ -13,3 +13,9 @@ logs/
 certs/
 *.log
 *.dump
+spool/
+*.sql.gz
+*.backup
+*.ndjson
+*.pem
+*.key

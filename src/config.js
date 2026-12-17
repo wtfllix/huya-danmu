@@ -7,6 +7,7 @@ const PLACEHOLDER_PASSWORDS = new Set([
   'change-me',
   'replace-with-a-long-random-password',
   'changeme',
+  'replace_with_real_db_password',
   'password'
 ])
 const PLACEHOLDER_TOKENS = new Set([
@@ -156,6 +157,9 @@ function validateConfig(config) {
       throw new Error('生产环境禁止使用占位 ADMIN_API_TOKEN')
     }
     const readonlyToken = (config.readonlyApiToken || '').trim()
+    if (PLACEHOLDER_TOKENS.has(readonlyToken.toLowerCase())) {
+      throw new Error('生产环境禁止使用占位 DANMU_READONLY_API_TOKEN')
+    }
     if (readonlyToken && readonlyToken === adminToken) {
       throw new Error('ADMIN_API_TOKEN 与 DANMU_READONLY_API_TOKEN 不能相同')
     }

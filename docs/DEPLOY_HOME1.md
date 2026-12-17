@@ -22,7 +22,7 @@ git clone git@github.com:wtfllix/huya-danmu.git .
 
 # 切换到审核通过的 commit 或分支
 git fetch --all --tags
-git checkout <TARGET_BRANCH_OR_COMMIT>
+git checkout --detach "${TARGET_COMMIT:?请先设置审核通过的 commit}"
 
 # 确认版本与工作区状态
 git status -sb
@@ -82,7 +82,7 @@ openssl rand -hex 32
 | `DATABASE_SSL_CA_PATH` | 自定义 CA 证书路径（容器内） | 留空 |
 | `DATABASE_POOL_MAX` | 连接池上限（目标库 `max_connections=30`） | `8` |
 | `ADMIN_API_TOKEN` | 管理 API 令牌 | **必填，无默认值** |
-| `DANMU_READONLY_API_TOKEN` | 只读审计令牌（须与管理令牌不同） | 按需填写 |
+| `DANMU_READONLY_API_TOKEN` | 只读审计令牌（须与管理令牌不同） | home1 必填 |
 | `HOT_RETENTION_DAYS` | 业务数据保留天数 | `90` |
 | `RAW_PAYLOAD_RETENTION_DAYS` | 原始协议调试载荷保留天数 | `7` |
 | `SPOOL_MAX_BYTES` | 本地 spool 容量上限（字节） | `2147483648`（2 GiB） |
@@ -143,21 +143,23 @@ sudo chmod -R 750 /opt/huya-danmu/data
 建议 `.env.home1` 中先留空 `HUYA_ROOM_ID` / `HUYA_ROOM_IDS`，启动后通过 API 添加单个房间：
 
 ```bash
-export ADMIN_TOKEN="<YOUR_ADMIN_API_TOKEN>"
+# 以下命令在同一 Bash 会话执行，不开启 set -x
+read -rs -p '管理令牌 ' ADMIN_TOKEN
+echo
+admin_request() {
+  printf 'Authorization: Bearer %s\n' "$ADMIN_TOKEN" | curl -fsS -H @- "$@"
+}
 
 # 1. 添加单个房间
-curl -fsS -X POST http://127.0.0.1:13000/api/v1/rooms \
-  -H "Authorization: Bearer ${ADMIN_TOKEN}" \
+admin_request -X POST http://127.0.0.1:13000/api/v1/rooms \
   -H "Content-Type: application/json" \
   -d '{"roomId":"<HUYA_ROOM_ID>"}'
 
 # 2. 查看房间列表与 UUID
-curl -fsS http://127.0.0.1:13000/api/v1/rooms \
-  -H "Authorization: Bearer ${ADMIN_TOKEN}"
+admin_request http://127.0.0.1:13000/api/v1/rooms
 
 # 3. 检查运行状态（观察 spoolDepth、lastWriteAt、rooms.listening）
-curl -fsS http://127.0.0.1:13000/api/v1/system/status \
-  -H "Authorization: Bearer ${ADMIN_TOKEN}"
+admin_request http://127.0.0.1:13000/api/v1/system/status
 ```
 
 确认监听端口仅绑定回环地址：
@@ -170,9 +172,10 @@ ss -tlnp | grep 13000
 确认只读令牌隔离（使用 `DANMU_READONLY_API_TOKEN` 请求 `/api/v1/system/status` 应返回 `401`）：
 
 ```bash
-export RO_TOKEN="<YOUR_READONLY_TOKEN>"
-curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:13000/api/v1/system/status \
-  -H "Authorization: Bearer ${RO_TOKEN}"
+read -rs -p '只读令牌 ' RO_TOKEN
+echo
+printf 'Authorization: Bearer %s\n' "$RO_TOKEN" | curl -H @- -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:13000/api/v1/system/status
+unset RO_TOKEN
 ```
 
 ---
@@ -182,33 +185,31 @@ curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:13000/api/v1/system/st
 单房间稳定运行后，逐个调用 `POST /api/v1/rooms` 添加其余 5 个房间（或在 `.env.home1` 中配置 `HUYA_ROOM_IDS=id1,id2,id3,id4,id5,id6` 后重启）：
 
 ```bash
-for rid in <ID1> <ID2> <ID3> <ID4> <ID5>; do
-  curl -fsS -X POST http://127.0.0.1:13000/api/v1/rooms \
-    -H "Authorization: Bearer ${ADMIN_TOKEN}" \
+read -r -a room_ids -p '输入待添加的虎牙房间号，以空格分隔 '
+for rid in "${room_ids[@]}"; do
+  [[ "$rid" =~ ^[0-9]+$ ]] || continue
+  admin_request -X POST http://127.0.0.1:13000/api/v1/rooms \
     -H "Content-Type: application/json" \
     -d "{\"roomId\":\"${rid}\"}"
   echo ""
 done
 ```
 
-禁用 / 重新启用 / 删除（软删除）房间：
+根据需要单独执行禁用、重新启用或软删除。先从房间列表取出目标 UUID，保存到 `ROOM_UUID`。
 
 ```bash
 # 禁用
-curl -fsS -X PATCH http://127.0.0.1:13000/api/v1/rooms/<ROOM_UUID> \
-  -H "Authorization: Bearer ${ADMIN_TOKEN}" \
+admin_request -X PATCH http://127.0.0.1:13000/api/v1/rooms/${ROOM_UUID:?} \
   -H "Content-Type: application/json" \
   -d '{"enabled":false}'
 
 # 启用
-curl -fsS -X PATCH http://127.0.0.1:13000/api/v1/rooms/<ROOM_UUID> \
-  -H "Authorization: Bearer ${ADMIN_TOKEN}" \
+admin_request -X PATCH http://127.0.0.1:13000/api/v1/rooms/${ROOM_UUID:?} \
   -H "Content-Type: application/json" \
   -d '{"enabled":true}'
 
 # 软删除
-curl -fsS -X DELETE http://127.0.0.1:13000/api/v1/rooms/<ROOM_UUID> \
-  -H "Authorization: Bearer ${ADMIN_TOKEN}"
+admin_request -X DELETE http://127.0.0.1:13000/api/v1/rooms/${ROOM_UUID:?}
 ```
 
 ---
@@ -223,8 +224,7 @@ curl -fsS http://127.0.0.1:13000/health/live
 curl -fsS http://127.0.0.1:13000/health/ready
 
 # 受保护的综合运行状态（需管理员令牌）
-curl -fsS http://127.0.0.1:13000/api/v1/system/status \
-  -H "Authorization: Bearer ${ADMIN_TOKEN}"
+admin_request http://127.0.0.1:13000/api/v1/system/status
 
 # Prometheus 指标
 curl -fsS http://127.0.0.1:13000/metrics
@@ -250,14 +250,15 @@ docker compose --env-file .env.home1 -f compose.home1.yaml logs --tail=500 app |
   - `/health/ready` 会返回 `503`（`database_unavailable`），`/health/live` 保持 `200`。
   - 采集到的弹幕和事件会继续写入 `/opt/huya-danmu/data/spool/`（`pending.ndjson`，超出 `SPOOL_MAX_MEMORY_EVENTS` 时自动溢出到 `overflow.ndjson`）。
   - 写入协程按指数退避（1s → 2s → … → 30s）重试，不会高频空转打爆数据库。
-  - Emby 恢复后自动按房间轮询公平重放积压数据，依赖 `ingest_id` 主键幂等去重（**at-least-once + 幂等写入**）。
+  - Emby 恢复后自动按房间轮询公平重放积压数据，弹幕按 `(ingest_id, occurred_at)` 去重，其他入库事件按 `ingest_id` 去重。上游重新发送且分配新 ID 的事件可能重复。
 - 如断连持续时间极长，请关注 `/api/v1/system/status` 中的 `spool.bytes` 与 `spool.maxBytes`（默认 2 GiB）。达到上限时，新入队事件会显式报错 `SPOOL_FULL` 并记录日志，不会静默丢弃。
 
 > **已知数据丢失窗口说明**
 > 1. 进程在收到 WebSocket 帧但尚未完成 `fs.appendFile` 落盘前被 `SIGKILL` / 宿主机断电。
 > 2. 操作系统页缓存尚未 `fsync` 到物理磁盘前宿主机突然断电。
 > 3. spool 达到 `SPOOL_MAX_BYTES` 上限或宿主机磁盘满时，后续到达的事件会被拒绝。
-> 4. 优雅停止超过 `GRACEFUL_SHUTDOWN_TIMEOUT_MS`（默认 15s）时，未刷完的队列仍保留在 `pending.ndjson` / `overflow.ndjson` 中，下次启动自动恢复（但若发生极端断电可能有半行损坏，启动时会自动隔离到 `corrupt.ndjson`）。
+> 4. 已提交到写入链且尚未落盘的请求也受 `SPOOL_MAX_MEMORY_EVENTS` 限制，超过时返回 `SPOOL_BUSY`。检查 `spool.pendingWrites`、`spool.metrics.rejected` 和磁盘 I/O。两个文件交换期间崩溃可能重复重放，临时文件与隔离文件需要额外磁盘空间。
+> 5. 优雅停止超过 `GRACEFUL_SHUTDOWN_TIMEOUT_MS`（默认 15s）时，未刷完的队列仍保留在 `pending.ndjson` / `overflow.ndjson` 中，下次启动自动恢复（但若发生极端断电可能有半行损坏，启动时会自动隔离到 `corrupt.ndjson`）。
 
 ---
 
@@ -269,7 +270,7 @@ du -sh /opt/huya-danmu/data/spool/
 ```
 
 - `pending.ndjson`：待写入/重放的活跃缓冲文件（正常空闲时为 0 字节）。
-- `overflow.ndjson`：超出内存队列上限（默认 50,000 条）时的磁盘溢出文件，恢复后自动删除。
+- `overflow.ndjson`：超出内存队列上限（默认 50,000 条）时的磁盘溢出文件，恢复后归零。
 - `corrupt.ndjson`：若曾因异常断电出现半行损坏 JSON，启动恢复时会自动隔离到此文件，供人工排查。
 
 容器重建后恢复：只要宿主机 `/opt/huya-danmu/data` 保留，直接 `docker compose ... up -d` 即可自动加载并重放。
@@ -278,14 +279,15 @@ du -sh /opt/huya-danmu/data/spool/
 
 ## 14. 数据保留预览
 
+**空库启动前先确认目标数据库和保留期。** 后台服务启动约 60 秒后会自动执行维护，以后每 24 小时执行。预览接口不会暂停定时任务。`AUTO_ARCHIVE_ENABLED=false` 只关闭自动归档，常规保留期清理仍会删除过期数据，无需等待独立归档。导入旧数据前单独备份并验证恢复。7 天规则针对弹幕的 `raw_payload`，直播事件的业务载荷按事件保留期处理。
+
 可在不执行任何删除的前提下预览当前保留策略（默认 90 天业务 / 7 天原始载荷）的影响范围：
 
 ```bash
-curl -fsS http://127.0.0.1:13000/api/v1/system/maintenance/preview \
-  -H "Authorization: Bearer ${ADMIN_TOKEN}"
+admin_request http://127.0.0.1:13000/api/v1/system/maintenance/preview
 ```
 
-返回内容包含 `plannedDropPartitions`（将直接 `DROP` 的完全过期分区）、`boundaryPartitions`（跨边界需分批 `DELETE` 的分区及行数）、`estimatedDeleteCounts` 与 `estimatedRawPayloadsToClear`。
+返回内容包含 `pruned.plannedDropPartitions`（将直接 `DROP` 的完全过期分区）、`pruned.boundaryPartitions`（跨边界需分批 `DELETE` 的分区及行数）、`pruned.estimatedDeleteCounts` 与 `estimatedRawPayloadsToClear`。
 
 ---
 
@@ -296,15 +298,15 @@ curl -fsS http://127.0.0.1:13000/api/v1/system/maintenance/preview \
 ```bash
 cd /opt/huya-danmu
 git fetch --all --tags
-git checkout <NEW_COMMIT>
+git checkout --detach "${NEW_COMMIT:?请先设置目标 commit}"
 docker compose --env-file .env.home1 -f compose.home1.yaml up -d --build
 ```
 
-**回滚**：
+**回滚前核对旧版本与数据库及 spool 格式兼容。** 切换 Git 版本不会恢复数据库或已被清理的分区。
 
 ```bash
 cd /opt/huya-danmu
-git checkout <PREVIOUS_COMMIT>
+git checkout --detach "${PREVIOUS_COMMIT:?请先设置兼容旧版本 commit}"
 docker compose --env-file .env.home1 -f compose.home1.yaml up -d --build
 ```
 
@@ -327,6 +329,20 @@ docker compose --env-file .env.home1 -f compose.home1.yaml up -d --build
 
 ## 17. 本机测试与生产环境之间的差异
 
-- **数据库**：本机开发环境未安装 Docker 与 PostgreSQL/PGlite，因此自动化测试基于 `node:test` + 模拟 `Pool`/协议 fixture 运行；真实 PostgreSQL 17.12 迁移、384 MiB 内存下的查询计划、锁超时与 418 GiB SSD I/O 需在 Emby 隔离/预发库验证。
-- **网络与延迟**：本机并发吞吐压测使用内存模拟写入与可选延迟，不能直接替代 home1 ↔ Emby（约 2ms RTT）及香港 SSH 反向隧道的真实链路表现。
-- **Docker 构建**：需在 home1 上执行 `docker compose --env-file .env.home1 -f compose.home1.yaml up -d --build` 完成真实镜像构建与容器健康检查验证。
+在本地 Linux 开发机用非 root 用户执行。使用 PostgreSQL 17 的 `initdb` 和 `pg_ctl`，设置 `PG_BIN` 为这些程序的绝对目录。测试在临时私有目录创建数据库，仅监听 Unix 套接字，结束时自动清理。不要提供真实数据库配置。
+
+```bash
+npm run check
+npm test
+PG_BIN="$(pg_config --bindir)" npm run test:home1
+```
+
+如已单独安装 PGlite，将 `AUDIT_TEST_PGLITE`、`RETENTION_TEST_PGLITE`、`WINDOW_TEST_PGLITE` 指向其 CommonJS 入口绝对路径后执行 `npm test`，以启用可选 SQL 测试。
+
+`test:home1` 会检查非超级用户并发迁移、月分区、闰日、过期边界、分区名称错配、断库健康检查、重放去重及六房间模拟写入。60 条/秒持续 30 秒，300 条/秒持续 10 秒，每秒轮换一个房间并行查询历史和高频统计。输出延迟为两项查询共同完成时间，CPU 和 RSS 仅统计 Node 测试进程。该结果不能代表六路真实 WebSocket、跨主机 RTT、香港隧道或生产数据库内存上限下的性能。
+
+构建镜像、容器重建后卷恢复和真实端口映射仍需在具备 Docker 的隔离环境验证。不要让测试容器连接正式库。
+
+## 18. 后续多房间查询建议
+
+先按服务端授权房间列表限制时间区间，使用 `(occurred_at, ingest_id)` 游标并绑定房间集合。UID 历史查询优先复用分区内现有 `(room_id, sender_uid, occurred_at DESC)` 索引。只有在执行计划显示跨房间排序或扫描成本偏高时，再评估 `(sender_uid, occurred_at DESC, ingest_id DESC)` 的写入与磁盘开销。关键词子串搜索可在独立环境评估 trigram 索引。跨房间统计需在完整窗口内聚合后取前 N 名，不能直接拼接各房间榜单。保留当前只读权限范围。

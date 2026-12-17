@@ -1,7 +1,8 @@
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const readline = require('node:readline')
-const { createReadStream } = require('node:fs')
+const { createReadStream, createWriteStream } = require('node:fs')
+const { pipeline } = require('node:stream/promises')
 const { sanitizeError } = require('../utils')
 
 const DEFAULT_MAX_BYTES = 2 * 1024 * 1024 * 1024 // 2 GiB
@@ -93,6 +94,7 @@ class DurableSpool {
     this.processing = false
     this.replaying = false
     this.writeChain = Promise.resolve()
+    this.pendingWrites = 0
     this.retryMs = 1000
     this.nextRetryAt = 0
     this.retryTimer = null
@@ -156,101 +158,100 @@ class DurableSpool {
   async #loadPendingFile() {
     const stream = createReadStream(this.file, { encoding: 'utf8' })
     const rl = readline.createInterface({ input: stream, crlfDelay: Infinity })
-    const corrupt = []
-    const extraOverflow = []
-    for await (const line of rl) {
-      if (!line) continue
-      try {
-        const parsed = JSON.parse(line)
-        if (this.queue.length < this.maxMemoryEvents) {
-          this.queue.push(parsed)
-        } else {
-          extraOverflow.push(line)
+    const extraFile = `${this.overflowFile}.merge.tmp`
+    let extra
+    let changed = false
+    try {
+      for await (const line of rl) {
+        if (!line) continue
+        let record
+        try {
+          record = JSON.parse(line)
+        } catch {
+          await this.#quarantine(line)
+          changed = true
+          continue
         }
-      } catch {
-        corrupt.push(line)
+        if (this.queue.length < this.maxMemoryEvents) {
+          this.queue.push(record)
+        } else {
+          extra ??= await fs.open(extraFile, 'w')
+          await extra.appendFile(line + '\n')
+        }
       }
+    } finally {
+      await extra?.close()
     }
-    if (corrupt.length) {
-      this.metrics.corruptLines += corrupt.length
-      await fs.appendFile(this.corruptFile, `${corrupt.join('\n')}\n`)
-      this.logger.warn?.({ count: corrupt.length, corruptFile: this.corruptFile }, '启动恢复时发现损坏的 spool 行，已隔离保存')
-    }
-    if (extraOverflow.length) {
-      const existingOverflow = await safeFileSize(this.overflowFile)
-      if (existingOverflow > 0) {
-        const tmp = `${this.overflowFile}.merge.tmp`
-        await fs.writeFile(tmp, `${extraOverflow.join('\n')}\n`)
-        const prev = await fs.readFile(this.overflowFile)
-        await fs.appendFile(tmp, prev)
-        await fs.rename(tmp, this.overflowFile)
-      } else {
-        await fs.writeFile(this.overflowFile, `${extraOverflow.join('\n')}\n`)
+    if (extra) {
+      // A lower memory limit after restart must not load the old overflow into RAM.
+      if (await safeFileSize(this.overflowFile)) {
+        await pipeline(createReadStream(this.overflowFile), createWriteStream(extraFile, { flags: 'a' }))
       }
+      await fs.rename(extraFile, this.overflowFile)
     }
-    if (corrupt.length || extraOverflow.length) {
-      await this.#rewritePendingImmediate()
-    } else {
-      this.fileBytes = await safeFileSize(this.file)
-    }
+    if (changed || extra) await this.#rewritePendingImmediate()
+    else this.fileBytes = await safeFileSize(this.file)
+  }
+
+  async #quarantine(line) {
+    await fs.appendFile(this.corruptFile, line + '\n')
+    this.metrics.corruptLines += 1
+    this.logger.warn?.({ corruptFile: this.corruptFile }, '已隔离损坏的 spool 行')
   }
 
   async #promoteOverflow() {
     if (this.overflowBytes <= 0 || this.queue.length >= this.maxMemoryEvents) return
     const capacity = this.maxMemoryEvents - this.queue.length
-    const stream = createReadStream(this.overflowFile, { encoding: 'utf8' })
-    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity })
-    const remaining = []
-    const corrupt = []
-    let promoted = 0
-    for await (const line of rl) {
-      if (!line) continue
-      if (promoted < capacity) {
-        try {
-          this.queue.push(JSON.parse(line))
-          promoted += 1
-        } catch {
-          corrupt.push(line)
+    const promoted = []
+    const tmp = `${this.overflowFile}.tmp`
+    let remainingBytes = 0
+    let remainingCount = 0
+    const self = this
+    async function *remaining() {
+      const input = createReadStream(self.overflowFile, { encoding: 'utf8' })
+      const lines = readline.createInterface({ input, crlfDelay: Infinity })
+      for await (const line of lines) {
+        if (!line) continue
+        if (promoted.length < capacity) {
+          try {
+            promoted.push(JSON.parse(line))
+          } catch {
+            await self.#quarantine(line)
+          }
+        } else {
+          remainingCount += 1
+          remainingBytes += Buffer.byteLength(line) + 1
+          yield line + '\n'
         }
-      } else {
-        remaining.push(line)
       }
     }
-    if (corrupt.length) {
-      this.metrics.corruptLines += corrupt.length
-      await fs.appendFile(this.corruptFile, `${corrupt.join('\n')}\n`)
-      this.logger.warn?.({ count: corrupt.length }, '从 overflow 恢复时发现损坏的 spool 行，已隔离保存')
-    }
-    if (remaining.length) {
-      const tmp = `${this.overflowFile}.tmp`
-      const body = `${remaining.join('\n')}\n`
-      await fs.writeFile(tmp, body)
-      await fs.rename(tmp, this.overflowFile)
-      this.overflowBytes = Buffer.byteLength(body, 'utf8')
-      this.overflowCount = remaining.length
-    } else {
-      await fs.unlink(this.overflowFile).catch(() => {})
-      this.overflowBytes = 0
-      this.overflowCount = 0
-    }
-    await this.#rewritePendingImmediate()
+    await pipeline(remaining(), createWriteStream(tmp))
+    // Publish pending first. A crash between renames may replay the same ingest IDs,
+    // but cannot remove the only copy of an uncommitted batch.
+    await this.#rewritePendingImmediate(this.queue.concat(promoted))
+    await fs.rename(tmp, this.overflowFile)
+    this.queue = this.queue.concat(promoted)
+    this.overflowBytes = remainingBytes
+    this.overflowCount = remainingCount
   }
 
   async enqueue(event) {
     if (!this.started) throw new Error('持久化缓冲尚未启动')
+    if (this.pendingWrites >= this.maxMemoryEvents) {
+      this.metrics.rejected += 1
+      throw Object.assign(new Error('spool 磁盘写入队列已满'), { code: 'SPOOL_BUSY' })
+    }
     const serialized = `${JSON.stringify(event)}\n`
     const lineBytes = Buffer.byteLength(serialized, 'utf8')
     const record = JSON.parse(serialized)
-    let rejectedError = null
+    this.pendingWrites += 1
 
     this.writeChain = this.writeChain.catch(() => {}).then(async () => {
       if (this.fileBytes + this.overflowBytes + lineBytes > this.maxBytes) {
-        this.metrics.rejected += 1
-        rejectedError = Object.assign(
+        throw Object.assign(
           new Error(`本地持久化缓冲已达到容量上限 (${this.maxBytes} bytes)`),
           { code: 'SPOOL_FULL' }
         )
-        return
       }
       if (this.queue.length < this.maxMemoryEvents && this.overflowCount === 0) {
         await fs.appendFile(this.file, serialized)
@@ -262,18 +263,24 @@ class DurableSpool {
         this.overflowCount += 1
       }
     })
-    await this.writeChain
-    if (rejectedError) {
-      this.logger.error?.({ bytes: this.bytes, maxBytes: this.maxBytes, depth: this.depth }, rejectedError.message)
-      throw rejectedError
+    try {
+      await this.writeChain
+    } catch (error) {
+      this.metrics.rejected += 1
+      this.metrics.lastError = sanitizeError(error)
+      this.metrics.lastFailureAt = new Date().toISOString()
+      this.logger.error?.({ bytes: this.bytes, maxBytes: this.maxBytes, depth: this.depth }, error.message)
+      throw error
+    } finally {
+      this.pendingWrites -= 1
     }
     this.#checkBacklogWarning()
     if (this.queue.length >= this.batchSize && Date.now() >= this.nextRetryAt) this.drain()
   }
 
-  async #rewritePendingImmediate() {
+  async #rewritePendingImmediate(records = this.queue) {
     const temporary = `${this.file}.tmp`
-    const body = this.queue.length ? `${this.queue.map(item => JSON.stringify(item)).join('\n')}\n` : ''
+    const body = records.length ? `${records.map(item => JSON.stringify(item)).join('\n')}\n` : ''
     await fs.writeFile(temporary, body)
     await fs.rename(temporary, this.file)
     this.fileBytes = Buffer.byteLength(body, 'utf8')
@@ -303,20 +310,18 @@ class DurableSpool {
   async drain({ force = false } = {}) {
     if (!this.started || this.processing) return
     if (!force && this.nextRetryAt > Date.now()) return
-    if (this.queue.length === 0) {
-      if (this.overflowCount > 0) {
+    this.processing = true
+    const startedAt = Date.now()
+    try {
+      if (!this.queue.length && this.overflowCount) {
         this.writeChain = this.writeChain.catch(() => {}).then(() => this.#promoteOverflow())
         await this.writeChain
       }
-      if (this.queue.length === 0) {
+      if (!this.queue.length) {
         this.replaying = false
         return
       }
-    }
-    this.processing = true
-    const { batch, indices } = selectFairBatch(this.queue, this.batchSize)
-    const startedAt = Date.now()
-    try {
+      const { batch, indices } = selectFairBatch(this.queue, this.batchSize)
       await this.processBatch(batch)
       this.metrics.processed += batch.length
       this.metrics.lastSuccessAt = new Date().toISOString()
@@ -384,6 +389,7 @@ class DurableSpool {
       })
     }
     await this.writeChain.catch(() => {})
+    clearTimeout(this.retryTimer)
     this.started = false
     this.replaying = false
   }
@@ -414,6 +420,7 @@ class DurableSpool {
   getStatus() {
     return {
       depth: this.depth,
+      pendingWrites: this.pendingWrites,
       queuedInMemory: this.queue.length,
       overflowCount: this.overflowCount,
       bytes: this.bytes,

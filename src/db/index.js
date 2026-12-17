@@ -967,19 +967,25 @@ class Database {
   async listMessagePartitions() {
     const { rows } = await this.query(
       `SELECT child.relname AS table_name,
+              pg_get_expr(child.relpartbound, child.oid) AS bounds,
               pg_total_relation_size(child.oid)::bigint AS total_bytes,
               GREATEST(child.reltuples, 0)::bigint AS estimated_rows
        FROM pg_inherits
        JOIN pg_class parent ON pg_inherits.inhparent = parent.oid
        JOIN pg_class child ON pg_inherits.inhrelid = child.oid
        JOIN pg_namespace ns ON ns.oid = parent.relnamespace
-       WHERE ns.nspname = 'public' AND parent.relname = 'danmu_messages' AND child.relname ~ '${PARTITION_NAME_PATTERN}'
+       WHERE child.relnamespace = parent.relnamespace AND ns.nspname = 'public' AND parent.relname = 'danmu_messages' AND child.relname ~ '${PARTITION_NAME_PATTERN}'
        ORDER BY child.relname`
     )
     const result = []
     for (const row of rows) {
       const parsed = parsePartitionName(row.table_name)
       if (!parsed) continue
+      // A renamed partition can look expired even when its actual range is live.
+      const bounds = /^FOR VALUES FROM \('([^']+)'\) TO \('([^']+)'\)$/.exec(row.bounds)
+      if (!bounds || Date.parse(bounds[1]) !== +parsed.start || Date.parse(bounds[2]) !== +parsed.end) {
+        throw new Error(`分区名称与实际范围不符，已中止维护: ${row.table_name}`)
+      }
       result.push({
         ...parsed,
         totalBytes: Number(row.total_bytes || 0),
@@ -1224,8 +1230,8 @@ class Database {
       for (const part of rawCandidatePartitions) {
         const { rows } = await this.query(
           `SELECT count(*)::bigint AS count FROM "${part.tableName}"
-           WHERE raw_payload IS NOT NULL AND occurred_at < $1::timestamptz`,
-          [rawCutoffIso]
+           WHERE raw_payload IS NOT NULL AND occurred_at < $1::timestamptz AND occurred_at >= $2::timestamptz`,
+          [rawCutoffIso, pruned.cutoffAt]
         )
         rawPayloadRows += Number(rows[0]?.count || 0)
       }

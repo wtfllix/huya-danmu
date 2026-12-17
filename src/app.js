@@ -2,7 +2,7 @@ const path = require('node:path')
 const { createHash, timingSafeEqual } = require('node:crypto')
 const Fastify = require('fastify')
 const fastifyStatic = require('@fastify/static')
-const { clampLimit, parseDate } = require('./utils')
+const { clampLimit, parseDate, sanitizeError, redactSensitive } = require('./utils')
 const { parseWindowQuery, createWindowTopService } = require('./services/window-top-service')
 const { RealtimeEventBus } = require('./services/realtime-event-bus')
 const { roomLiveStatus } = require('./services/live-status')
@@ -125,11 +125,11 @@ function buildApp({ config, database, detector, supervisor, spool, storage, arch
     const statusCode = error.statusCode || (error.code === '23505' ? 409 : 500)
     if (statusCode >= 500) {
       const auditRoute = AUDIT_READ_ROUTES.has(request.routeOptions.url)
-      const fields = auditRoute ? { statusCode, route: request.routeOptions.url } : { err: error }
+      const fields = auditRoute ? { statusCode, route: request.routeOptions.url } : { err: sanitizeError(error) }
       request.log.error(fields, '请求处理失败')
     }
     if (statusCode === 429) reply.header('Retry-After', error.retryAfter || 60)
-    reply.code(statusCode).send({ error: error.message, code: error.code || 'REQUEST_FAILED' })
+    reply.code(statusCode).send({ error: redactSensitive(error.message), code: error.code || 'REQUEST_FAILED' })
   })
 
   app.get('/health/live', async () => ({ status: 'ok' }))

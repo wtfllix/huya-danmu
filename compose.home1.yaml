@@ -43,7 +43,7 @@ services:
 
       # API 鉴权令牌（生产环境必填）
       ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:?ADMIN_API_TOKEN is required}
-      DANMU_READONLY_API_TOKEN: ${DANMU_READONLY_API_TOKEN:-}
+      DANMU_READONLY_API_TOKEN: ${DANMU_READONLY_API_TOKEN:?DANMU_READONLY_API_TOKEN is required}
 
       # 房间初始化（可选，推荐通过 API / Web 页面管理）
       HUYA_ROOM_ID: ${HUYA_ROOM_ID:-}

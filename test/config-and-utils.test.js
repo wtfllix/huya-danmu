@@ -62,7 +62,7 @@ test('validateConfig rejects missing and placeholder credentials in production',
   assert.equal(missingUrl.databaseUrl, '')
   assert.throws(() => validateConfig(missingUrl), /DATABASE_URL/)
 
-  for (const badPass of ['change-me', 'huya', 'replace-with-a-long-random-password', '']) {
+  for (const badPass of ['change-me', 'REPLACE_WITH_REAL_DB_PASSWORD', 'huya', 'replace-with-a-long-random-password', '']) {
     const cfg = { ...missingUrl, databaseUrl: `postgres://huya:${badPass}@10.0.0.14:5432/huya_danmu`, apiToken: 'valid-admin-token-123' }
     assert.throws(() => validateConfig(cfg), /密码/)
   }
@@ -77,6 +77,7 @@ test('validateConfig rejects missing and placeholder credentials in production',
   assert.throws(() => validateConfig(sameTokens), /不能相同/)
 
   const valid = { ...missingToken, apiToken: 'admin-strong-token', readonlyApiToken: 'readonly-strong-token' }
+  assert.throws(() => validateConfig({ ...valid, readonlyApiToken: 'change-me' }), /占位/)
   assert.doesNotThrow(() => validateConfig(valid))
 })
 

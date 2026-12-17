@@ -18,3 +18,7 @@ test
 *.dump
 *.pem
 *.key
+spool/
+*.sql.gz
+*.backup
+*.ndjson

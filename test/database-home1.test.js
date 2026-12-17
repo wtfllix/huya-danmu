@@ -135,9 +135,9 @@ test('pruneExpired drops completely expired partitions before batch deleting bou
         if (sql.includes('FROM pg_inherits')) {
           return {
             rows: [
-              { table_name: 'danmu_messages_2025_12', total_bytes: '1000', estimated_rows: '10' }, // expired month
-              { table_name: 'danmu_messages_2026_01_01', total_bytes: '2000', estimated_rows: '20' }, // boundary day
-              { table_name: 'danmu_messages_2026_01_02', total_bytes: '3000', estimated_rows: '30' } // retained day
+              { table_name: 'danmu_messages_2025_12', bounds: "FOR VALUES FROM ('2025-12-01 00:00:00+00') TO ('2026-01-01 00:00:00+00')", total_bytes: '1000', estimated_rows: '10' }, // expired month
+              { table_name: 'danmu_messages_2026_01_01', bounds: "FOR VALUES FROM ('2026-01-01 00:00:00+00') TO ('2026-01-02 00:00:00+00')", total_bytes: '2000', estimated_rows: '20' }, // boundary day
+              { table_name: 'danmu_messages_2026_01_02', bounds: "FOR VALUES FROM ('2026-01-02 00:00:00+00') TO ('2026-01-03 00:00:00+00')", total_bytes: '3000', estimated_rows: '30' } // retained day
             ]
           }
         }

@@ -1,6 +1,6 @@
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { storageStatus } = require('../utils')
+const { storageStatus, sanitizeError } = require('../utils')
 
 async function directorySize(directory) {
   let total = 0
@@ -83,7 +83,7 @@ class StorageService {
         databaseDetails = await this.database.databaseStorageDetails()
       }
     } catch (error) {
-      this.logger.warn?.({ error }, '无法读取 PostgreSQL 分类容量')
+      this.logger.warn?.({ error: sanitizeError(error) }, '无法读取 PostgreSQL 分类容量')
     }
     const targets = []
     if (this.databaseStoragePath) {
@@ -147,7 +147,7 @@ class StorageService {
     for (const target of this.latest) {
       const before = previous.get(target.target)
       if (['warning', 'high', 'critical'].includes(target.status) && before !== target.status) {
-        await this.sendAlert(target).catch(error => this.logger.error?.({ error }, '磁盘 Webhook 告警失败'))
+        await this.sendAlert(target).catch(error => this.logger.error?.({ error: sanitizeError(error) }, '磁盘 Webhook 告警失败'))
       }
     }
     return this.latest
