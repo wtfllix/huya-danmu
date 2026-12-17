@@ -7,6 +7,7 @@ const { parseWindowQuery, createWindowTopService } = require('./services/window-
 const { RealtimeEventBus } = require('./services/realtime-event-bus')
 const { roomLiveStatus } = require('./services/live-status')
 const { parseAuditFrequencyQuery, createAuditFrequencyService } = require('./services/audit-frequency')
+const { version: appVersion } = require('../package.json')
 
 const REALTIME_TOP_CACHE_TTL_MS = 5_000
 const HISTORY_ROUTE = '/api/v1/rooms/:id/messages'
@@ -26,19 +27,22 @@ const auditLogging = {
 }
 const tokenDigest = token => createHash('sha256').update(token).digest()
 
-function buildApp({ config, database, detector, supervisor, spool, storage, archives, eventBus, loggerOptions } = {}) {
+function buildApp({ config, database, detector, supervisor, spool, storage, archives, eventBus, getMaintenanceState, loggerOptions } = {}) {
   const adminToken = config.apiToken?.trim()
   const readonlyToken = config.readonlyApiToken?.trim()
   if (adminToken && adminToken === readonlyToken) throw new Error('管理令牌和只读令牌必须不同')
   const adminDigest = adminToken ? tokenDigest(adminToken) : null
   const readonlyDigest = readonlyToken ? tokenDigest(readonlyToken) : null
-  const app = Fastify({ logger: loggerOptions || { level: config.logLevel } })
+  const app = Fastify({ logger: loggerOptions || { level: config.logLevel }, trustProxy: Boolean(config.trustProxy) })
   const realtimeEventBus = eventBus || new RealtimeEventBus({ ringSize: config.realtimeRingSize || 3000 })
   const realtimeTopCache = new Map()
   const realtimeTopPending = new Map()
   const sessionTopCache = new Map()
   const getWindowTop = createWindowTopService(database)
-  const getAuditFrequency = createAuditFrequencyService(database)
+  const getAuditFrequency = createAuditFrequencyService(database, {
+    maxConcurrent: config.auditFrequencyMaxConcurrent,
+    cacheTtlMs: config.auditFrequencyCacheTtlMs
+  })
 
   function analyticsError(message, code = 'INVALID_PARAMETER', statusCode = 400) {
     return Object.assign(new Error(message), { code, statusCode })
@@ -131,6 +135,10 @@ function buildApp({ config, database, detector, supervisor, spool, storage, arch
   app.get('/health/live', async () => ({ status: 'ok' }))
   app.get('/health/ready', async (_request, reply) => {
     if (!database.ready) return reply.code(503).send({ status: 'not_ready' })
+    if (typeof database.ping === 'function') {
+      const ok = await database.ping(2000)
+      if (!ok) return reply.code(503).send({ status: 'not_ready', reason: 'database_unavailable' })
+    }
     return { status: 'ready', spoolDepth: spool.depth }
   })
 
@@ -166,6 +174,18 @@ function buildApp({ config, database, detector, supervisor, spool, storage, arch
     for (const item of storage.latest) {
       if (Number.isFinite(item.percent)) lines.push(`huya_storage_used_percent{target="${item.target}"} ${item.percent}`)
     }
+    if (typeof spool.getStatus === 'function') {
+      const spoolStatus = spool.getStatus()
+      lines.push('# HELP huya_spool_bytes Bytes currently stored in local durable spool', '# TYPE huya_spool_bytes gauge')
+      lines.push(`huya_spool_bytes ${spoolStatus.bytes}`)
+    }
+    if (typeof database.poolStats === 'function') {
+      const pool = database.poolStats()
+      lines.push('# HELP huya_db_pool_connections PostgreSQL pool connection counts', '# TYPE huya_db_pool_connections gauge')
+      lines.push(`huya_db_pool_connections{state="total"} ${pool.total}`)
+      lines.push(`huya_db_pool_connections{state="idle"} ${pool.idle}`)
+      lines.push(`huya_db_pool_connections{state="waiting"} ${pool.waiting}`)
+    }
     reply.type('text/plain; version=0.0.4').send(`${lines.join('\n')}\n`)
   })
 
@@ -184,10 +204,11 @@ function buildApp({ config, database, detector, supervisor, spool, storage, arch
       throw Object.assign(new Error('该房间已经存在'), { statusCode: 409 })
     }
     const detected = await detector.detect(externalRoomId)
+    const customName = typeof request.body?.anchorName === 'string' ? request.body.anchorName.trim() : ''
     const room = await database.createRoom({
       externalRoomId,
       anchorUid: detected.anchorUid,
-      anchorName: detected.anchorName,
+      anchorName: customName || detected.anchorName,
       metadata: detected.metadata
     })
     await supervisor.checkRoom(room)
@@ -210,6 +231,7 @@ function buildApp({ config, database, detector, supervisor, spool, storage, arch
   app.patch('/api/v1/rooms/:id', async request => {
     const patch = {}
     if (typeof request.body?.enabled === 'boolean') patch.enabled = request.body.enabled
+    if (typeof request.body?.anchorName === 'string') patch.anchorName = request.body.anchorName.trim() || null
     const room = await database.updateRoom(request.params.id, patch)
     if (!room) throw Object.assign(new Error('房间不存在'), { statusCode: 404 })
     await supervisor.tick()
@@ -460,6 +482,47 @@ function buildApp({ config, database, detector, supervisor, spool, storage, arch
     }
     await database.finalizeDailyTop(date)
     return { status: 'completed', date }
+  })
+
+  app.get('/api/v1/system/status', async () => {
+    const rooms = await database.listRooms()
+    const summary = { configured: rooms.length, enabled: 0, live: 0, listening: 0, degraded: 0, offline: 0, unknown: 0 }
+    for (const room of rooms) {
+      if (room.enabled) summary.enabled += 1
+      if (room.metadata?.liveStatusState === 'live') summary.live += 1
+      if (room.runtime_status === 'listening') summary.listening += 1
+      else if (room.runtime_status === 'degraded') summary.degraded += 1
+      else if (room.runtime_status === 'offline') summary.offline += 1
+      else if (room.runtime_status === 'unknown') summary.unknown += 1
+    }
+    return {
+      version: appVersion,
+      uptimeSeconds: Math.floor(process.uptime()),
+      rooms: summary,
+      database: {
+        ready: Boolean(database.ready),
+        connected: Boolean(database.connected ?? database.ready),
+        pool: typeof database.poolStats === 'function' ? database.poolStats() : null,
+        lastConnectedAt: database.lastConnectedAt || null,
+        lastWriteAt: database.lastWriteAt || null,
+        lastError: database.lastError || null
+      },
+      spool: typeof spool.getStatus === 'function' ? spool.getStatus() : { depth: spool.depth },
+      maintenance: typeof getMaintenanceState === 'function' ? getMaintenanceState() : null
+    }
+  })
+
+  app.get('/api/v1/system/maintenance/preview', async request => {
+    if (typeof database.runMaintenance !== 'function') {
+      throw Object.assign(new Error('当前环境不支持维护预览'), { statusCode: 501 })
+    }
+    const rawDays = request.query?.raw_payload_retention_days !== undefined
+      ? clampLimit(request.query.raw_payload_retention_days, config.rawPayloadRetentionDays || 7, 3650)
+      : (config.rawPayloadRetentionDays || 7)
+    const hotDays = request.query?.hot_retention_days !== undefined
+      ? clampLimit(request.query.hot_retention_days, config.hotRetentionDays || 90, 3650)
+      : (config.hotRetentionDays || 90)
+    return database.runMaintenance(rawDays, hotDays, { dryRun: true })
   })
 
   app.get('/api/v1/system/storage', async () => storage.latest.length ? storage.latest : storage.sample())

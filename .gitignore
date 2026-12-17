@@ -2,9 +2,14 @@ node_modules/
 .DS_Store
 .npmignore
 .env
+.env.*
+!.env.example
+!.env.home1.example
 data/*
 !data/.gitkeep
 backup/
-.env.bak*
 backups/
+logs/
+certs/
+*.log
 *.dump

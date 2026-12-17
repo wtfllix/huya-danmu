@@ -1,6 +1,7 @@
 const crypto = require('node:crypto')
 const HuyaDanmu = require('../../index')
 const { RealtimeEventBus } = require('./realtime-event-bus')
+const { sanitizeError } = require('../utils')
 
 function restoreSnapshotPayload(payload, now = Date.now(), logger = console) {
   if (!payload || !Array.isArray(payload.items)) return null
@@ -27,15 +28,17 @@ function restoreSnapshotPayload(payload, now = Date.now(), logger = console) {
 }
 
 class CollectorSupervisor {
-  constructor({ database, detector, spool, config = {}, eventBus, logger = console }) {
+  constructor({ database, detector, spool, config = {}, eventBus, clientFactory, logger = console }) {
     this.database = database
     this.detector = detector
     this.spool = spool
     this.config = config
     this.eventBus = eventBus || new RealtimeEventBus({ ringSize: config.realtimeRingSize || 3000 })
+    this.clientFactory = clientFactory || (options => new HuyaDanmu(options))
     this.logger = logger
     this.runtime = new Map()
     this.started = false
+    this.ticking = false
     this.lifecycle = 0
     this.metrics = { chat: 0, gift: 0, paid_message_snapshot: 0, online: 0, errors: 0, parseErrors: 0, reconnects: 0, statusCheckErrors: 0 }
   }
@@ -45,13 +48,20 @@ class CollectorSupervisor {
     await this.database.resetLiveStatusAuthorities()
     this.started = true
     this.lifecycle += 1
-    if (this.config.initialRoomId && !(await this.database.getRoomByExternalId(this.config.initialRoomId))) {
-      await this.database.createRoom({
-        externalRoomId: this.config.initialRoomId
-      })
+    const seedIds = Array.isArray(this.config.initialRoomIds) && this.config.initialRoomIds.length
+      ? this.config.initialRoomIds
+      : (this.config.initialRoomId ? [this.config.initialRoomId] : [])
+    for (const externalRoomId of seedIds) {
+      const id = String(externalRoomId || '').trim()
+      if (!id) continue
+      if (!(await this.database.getRoomByExternalId(id))) {
+        await this.database.createRoom({ externalRoomId: id })
+      }
     }
     await this.tick()
-    this.timer = setInterval(() => this.tick(), this.config.pollIntervalMs)
+    this.timer = setInterval(() => {
+      this.tick().catch(error => this.logger.error?.({ error: sanitizeError(error) }, '房间轮询周期失败'))
+    }, this.config.pollIntervalMs)
     this.timer.unref?.()
   }
 
@@ -62,14 +72,17 @@ class CollectorSupervisor {
     const states = [...this.runtime.values()]
     for (const state of states) {
       state.cancelled = true
+      state.starting = false
       const client = state.client
       state.client = null
       state.ready = false
       client?.stop()
     }
     // Drain in-flight checks before closing the database; shutdown is not a platform OFFLINE.
-    await Promise.all(states.map(state => state.checkDone))
-    await this.database.resetLiveStatusAuthorities()
+    await Promise.all(states.map(state => Promise.resolve(state.checkDone).catch(() => {})))
+    await this.database.resetLiveStatusAuthorities().catch(error => {
+      this.logger.warn?.({ error: sanitizeError(error) }, '停服重置房间直播状态失败')
+    })
     this.runtime.clear()
   }
 
@@ -85,20 +98,56 @@ class CollectorSupervisor {
   }
 
   async tick() {
+    if (this.ticking) return
+    this.ticking = true
     const lifecycle = this.lifecycle
-    const rooms = await this.database.listRooms()
-    for (const room of rooms) {
-      if (lifecycle !== this.lifecycle) return
-      if (!room.enabled) {
-        await this.stopCollector(room, 'disabled')
-        continue
+    try {
+      const rooms = await this.database.listRooms()
+      const enabled = []
+      for (const room of rooms) {
+        if (lifecycle !== this.lifecycle) return
+        if (!room.enabled) {
+          await this.stopCollector(room, 'disabled')
+          continue
+        }
+        enabled.push(room)
       }
-      this.checkRoom(room).catch(error => this.logger.error?.({ error, roomId: room.id }, '房间状态检查失败'))
+      const concurrency = Math.max(1, Math.min(enabled.length || 1, this.config.statusCheckConcurrency || 3))
+      let cursor = 0
+      const worker = async () => {
+        while (cursor < enabled.length && lifecycle === this.lifecycle) {
+          const room = enabled[cursor]
+          cursor += 1
+          await this.checkRoom(room).catch(error => {
+            this.logger.error?.({ error: sanitizeError(error), roomId: room.id }, '房间状态检查失败')
+          })
+        }
+      }
+      if (enabled.length) {
+        const workers = Array.from({ length: concurrency }, () => worker())
+        // 触发并发受限检查，不阻塞 start()/tick() 返回与 HTTP 监听暴露
+        this.tickDone = Promise.all(workers).finally(() => { this.ticking = false })
+        return
+      }
+      this.ticking = false
+    } catch (error) {
+      this.ticking = false
+      throw error
     }
   }
 
   async checkRoom(room) {
-    const state = this.runtime.get(room.id) || { checking: false, offlineCount: 0, client: null, session: null }
+    const state = this.runtime.get(room.id) || {
+      checking: false,
+      starting: false,
+      offlineCount: 0,
+      client: null,
+      session: null,
+      lastCheckedAt: null,
+      lastMessageAt: null,
+      lastError: null,
+      reconnects: 0
+    }
     this.runtime.set(room.id, state)
     if (state.checking) return
     state.cancelled = false
@@ -112,10 +161,13 @@ class CollectorSupervisor {
       } catch (error) {
         if (state.cancelled) return
         state.offlineCount = 0
-        await this.database.recordLiveStatusFailure(room.id)
+        state.lastError = sanitizeError(error)
+        await this.database.recordLiveStatusFailure(room.id).catch(() => {})
         throw error
       }
       if (state.cancelled) return
+      state.lastCheckedAt = result.checkedAt || new Date().toISOString()
+      state.lastError = null
       const observedSession = await this.database.recordLiveObservation(room.id, result)
       if (state.cancelled) return
       if (result.status === 'live') {
@@ -126,8 +178,8 @@ class CollectorSupervisor {
           state.ready = false
           previousClient.stop()
         }
-        if (!state.client) await this.startCollector(room, result, state)
-        else {
+        if (!state.client && !state.starting) await this.startCollector(room, result, state)
+        else if (state.client) {
           // A later successful poll may supply the platform start missing on the first poll.
           state.session = observedSession
           if (!state.cancelled && state.ready) await this.database.setRoomStatus(room.id, 'listening', { error: null })
@@ -148,11 +200,12 @@ class CollectorSupervisor {
     } catch (error) {
       if (state.cancelled) return
       this.metrics.statusCheckErrors += 1
+      state.lastError = sanitizeError(error)
       const status = state.client ? 'degraded' : 'unknown'
       await this.database.setRoomStatus(room.id, status, {
         reason: 'status_check_failed',
-        error: { message: error.message, code: error.code || null }
-      })
+        error: { message: state.lastError.message, code: state.lastError.code }
+      }).catch(() => {})
       throw error
     } finally {
       state.checking = false
@@ -161,55 +214,64 @@ class CollectorSupervisor {
   }
 
   async startCollector(room, detection, state = this.runtime.get(room.id)) {
-    const session = await this.database.startSession(room.id, detection.metadata)
-    if (state.cancelled) return
-    state.session = session
-    state.ready = false
-    await this.database.setRoomStatus(room.id, 'starting', { reason: 'live_detected', source: detection.source })
-    if (state.cancelled) return
-    const client = new HuyaDanmu({
-      roomid: room.external_room_id,
-      proxy: this.config.proxy || undefined,
-      wsUrl: this.config.allowInsecureWs ? HuyaDanmu.WS_URL : HuyaDanmu.WSS_URL,
-      logger: this.logger
-    })
-    state.client = client
+    if (state.starting || state.client) return
+    state.starting = true
+    try {
+      const session = await this.database.startSession(room.id, detection.metadata)
+      if (state.cancelled) return
+      state.session = session
+      state.ready = false
+      await this.database.setRoomStatus(room.id, 'starting', { reason: 'live_detected', source: detection.source })
+      if (state.cancelled) return
+      const client = this.clientFactory({
+        roomid: room.external_room_id,
+        proxy: this.config.proxy || undefined,
+        wsUrl: this.config.allowInsecureWs ? HuyaDanmu.WS_URL : HuyaDanmu.WSS_URL,
+        logger: this.logger
+      })
+      state.client = client
 
-    client.on('ready', () => {
-      if (state.cancelled || state.client !== client) return
-      state.ready = true
-      this.database.setRoomStatus(room.id, 'listening', { reason: 'subscription_ready', error: null })
-        .catch(error => this.logger.error?.({ error, roomId: room.id }, '更新监听状态失败'))
-    })
-    client.on('message', message => {
-      if (!state.cancelled && state.client === client) return this.onMessage(room, session, message)
-    })
-    client.on('parseError', ({ uri, error, payloadLength, offset, tag, type, bufferLength, remainingBytes, expectedReadBytes }) => {
-      this.metrics.parseErrors += 1
-      this.logger.warn?.({
-        error, uri, payloadLength, offset, tag, type, bufferLength, remainingBytes, expectedReadBytes, roomId: room.id
-      }, '虎牙消息解析失败')
-    })
-    client.on('error', error => {
-      if (state.cancelled || state.client !== client) return
-      this.metrics.errors += 1
-      this.logger.error?.({ error, roomId: room.id }, '虎牙采集连接异常')
-      this.database.setRoomStatus(room.id, 'degraded', {
-        reason: 'collector_error',
-        error: { message: error.message, code: error.code || null }
-      }).catch(() => {})
-    })
-    client.on('close', () => {
-      this.metrics.reconnects += 1
-      if (state.client === client) {
-        state.ready = false
-        if (!client._client) state.client = null
-        this.database.setRoomStatus(room.id, 'degraded', { reason: 'collector_disconnected' }).catch(() => {})
-      }
-    })
-    await client.start()
-    // start() can finish its own HTTP lookup after stop(); close any late connection.
-    if (state.cancelled) client.stop()
+      client.on('ready', () => {
+        if (state.cancelled || state.client !== client) return
+        state.ready = true
+        state.lastError = null
+        this.database.setRoomStatus(room.id, 'listening', { reason: 'subscription_ready', error: null })
+          .catch(error => this.logger.error?.({ error: sanitizeError(error), roomId: room.id }, '更新监听状态失败'))
+      })
+      client.on('message', message => {
+        if (!state.cancelled && state.client === client) return this.onMessage(room, session, message)
+      })
+      client.on('parseError', ({ uri, error, payloadLength, offset, tag, type, bufferLength, remainingBytes, expectedReadBytes }) => {
+        this.metrics.parseErrors += 1
+        this.logger.warn?.({
+          error: sanitizeError(error), uri, payloadLength, offset, tag, type, bufferLength, remainingBytes, expectedReadBytes, roomId: room.id
+        }, '虎牙消息解析失败')
+      })
+      client.on('error', error => {
+        if (state.cancelled || state.client !== client) return
+        this.metrics.errors += 1
+        state.lastError = sanitizeError(error)
+        this.logger.error?.({ error: state.lastError, roomId: room.id }, '虎牙采集连接异常')
+        this.database.setRoomStatus(room.id, 'degraded', {
+          reason: 'collector_error',
+          error: { message: state.lastError.message, code: state.lastError.code }
+        }).catch(() => {})
+      })
+      client.on('close', () => {
+        this.metrics.reconnects += 1
+        state.reconnects = (state.reconnects || 0) + 1
+        if (state.client === client) {
+          state.ready = false
+          if (!client._client) state.client = null
+          this.database.setRoomStatus(room.id, 'degraded', { reason: 'collector_disconnected' }).catch(() => {})
+        }
+      })
+      await client.start()
+      // start() can finish its own HTTP lookup after stop(); close any late connection.
+      if (state.cancelled) client.stop()
+    } finally {
+      state.starting = false
+    }
   }
 
   async stopCollector(room, reason) {
@@ -223,6 +285,7 @@ class CollectorSupervisor {
     if (state) {
       state.session = null
       state.ready = false
+      state.starting = false
     }
     await this.database.endSession(room.id, reason === 'disabled' ? 'interrupted' : 'completed')
     await this.database.setRoomStatus(room.id, reason === 'disabled' ? 'disabled' : 'offline', { reason })
@@ -232,6 +295,8 @@ class CollectorSupervisor {
     if (this.metrics[message.type] !== undefined) this.metrics[message.type] += 1
     const receivedAt = new Date()
     if (message.type === 'online') return
+    const runtimeState = this.runtime.get(room.id)
+    if (runtimeState) runtimeState.lastMessageAt = receivedAt.toISOString()
     const occurredAt = Number.isFinite(message.time) ? new Date(message.time) : receivedAt
     const normalized = this.#normalizeMessage(room, session, message, receivedAt, occurredAt)
     if (!normalized) return
@@ -424,8 +489,13 @@ class CollectorSupervisor {
     return [...this.runtime.entries()].map(([roomId, state]) => ({
       roomId,
       connected: Boolean(state.client),
+      ready: Boolean(state.ready),
       sessionId: state.session?.id || null,
-      offlineCount: state.offlineCount
+      offlineCount: state.offlineCount,
+      lastCheckedAt: state.lastCheckedAt || null,
+      lastMessageAt: state.lastMessageAt || null,
+      reconnects: state.reconnects || 0,
+      lastError: state.lastError || null
     }))
   }
 }

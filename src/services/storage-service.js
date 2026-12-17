@@ -54,15 +54,18 @@ function addProjection(snapshot, samples) {
   const elapsedDays = (new Date(last.sampled_at) - new Date(first.sampled_at)) / 86400000
   if (elapsedDays < 1) return { ...snapshot, growthBytesPerDay: null, daysRemaining: null }
   const growth = (Number(last.used_bytes) - Number(first.used_bytes)) / elapsedDays
-  const daysRemaining = growth > 0 ? snapshot.availableBytes / growth : null
+  const daysRemaining = growth > 0 && snapshot.availableBytes !== null && snapshot.availableBytes !== undefined
+    ? snapshot.availableBytes / growth
+    : null
   return { ...snapshot, growthBytesPerDay: growth > 0 ? growth : 0, daysRemaining }
 }
 
 class StorageService {
-  constructor({ database, archiveDir, spoolDir = null, backupPath, databaseStoragePath, webhookUrl = '', fetchImpl = globalThis.fetch, logger = console }) {
+  constructor({ database, archiveDir, spoolDir = null, spool = null, backupPath, databaseStoragePath, webhookUrl = '', fetchImpl = globalThis.fetch, logger = console }) {
     this.database = database
     this.archiveDir = archiveDir
     this.spoolDir = spoolDir
+    this.spool = spool
     this.backupPath = backupPath
     this.databaseStoragePath = databaseStoragePath
     this.webhookUrl = webhookUrl
@@ -73,17 +76,27 @@ class StorageService {
 
   async sample() {
     let databaseSizes = {}
+    let databaseDetails = null
     try {
       databaseSizes = await this.database.databaseSizes()
+      if (typeof this.database.databaseStorageDetails === 'function') {
+        databaseDetails = await this.database.databaseStorageDetails()
+      }
     } catch (error) {
       this.logger.warn?.({ error }, '无法读取 PostgreSQL 分类容量')
     }
     const targets = []
     if (this.databaseStoragePath) {
-      targets.push(await fileSystemSnapshot('database', this.databaseStoragePath, databaseSizes))
+      const snap = await fileSystemSnapshot('database', this.databaseStoragePath, databaseSizes)
+      snap.scope = 'local_database'
+      snap.diskStatus = snap.status === 'unknown' ? 'unavailable' : 'available'
+      if (databaseDetails) snap.details = databaseDetails
+      targets.push(snap)
     } else {
       targets.push({
         target: 'database',
+        scope: 'remote_database',
+        diskStatus: 'unavailable',
         path: null,
         totalBytes: null,
         usedBytes: databaseSizes.database_bytes ? Number(databaseSizes.database_bytes) : null,
@@ -91,18 +104,39 @@ class StorageService {
         percent: null,
         status: 'unknown',
         categorySizes: databaseSizes,
-        error: '未配置 DATABASE_STORAGE_PATH，只能读取数据库对象大小'
+        details: {
+          physicalDisk: 'unknown',
+          tables: databaseDetails?.tables || [],
+          partitions: databaseDetails?.partitions || []
+        },
+        error: '远程数据库模式：无法通过普通账号读取宿主机物理磁盘容量，仅展示 PostgreSQL 对象体积'
       })
     }
     const archiveBytes = await directorySize(this.archiveDir).catch(() => 0)
     const spoolBytes = this.spoolDir ? await directorySize(this.spoolDir).catch(() => 0) : 0
-    targets.push(await fileSystemSnapshot('archive', this.archiveDir, { archive_bytes: archiveBytes, spool_bytes: spoolBytes }))
+    const localSnap = await fileSystemSnapshot('archive', this.archiveDir, { archive_bytes: archiveBytes, spool_bytes: spoolBytes })
+    localSnap.scope = 'local'
+    localSnap.diskStatus = localSnap.status === 'unknown' ? 'unavailable' : 'available'
+    if (this.spool && typeof this.spool.getStatus === 'function') {
+      const spoolStatus = this.spool.getStatus()
+      localSnap.details = {
+        spoolDepth: spoolStatus.depth,
+        spoolBytes: spoolStatus.bytes,
+        spoolMaxBytes: spoolStatus.maxBytes,
+        oldestEventAt: spoolStatus.oldestEventAt,
+        replaying: spoolStatus.replaying
+      }
+    }
+    targets.push(localSnap)
     if (this.backupPath) {
       const backupBytes = await directorySize(this.backupPath).catch(() => 0)
-      targets.push(await fileSystemSnapshot('backup', this.backupPath, { backup_bytes: backupBytes }))
+      const backupSnap = await fileSystemSnapshot('backup', this.backupPath, { backup_bytes: backupBytes })
+      backupSnap.scope = 'local'
+      backupSnap.diskStatus = backupSnap.status === 'unknown' ? 'unavailable' : 'available'
+      targets.push(backupSnap)
     } else {
       targets.push({
-        target: 'backup', path: null, totalBytes: null, usedBytes: null, availableBytes: null,
+        target: 'backup', scope: 'local', diskStatus: 'unavailable', path: null, totalBytes: null, usedBytes: null, availableBytes: null,
         percent: null, status: 'unknown', categorySizes: {}, error: '未配置 BACKUP_PATH'
       })
     }

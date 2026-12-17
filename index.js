@@ -1106,7 +1106,8 @@ class huya_danmu extends EventEmitter {
     clearTimeout(this._handshake_timer)
     this._starting = false
     if (this._stopped) return
-    const delay = Math.min(1000 * Math.pow(2, this._retry++), 30000)
+    const base = Math.min(1000 * Math.pow(2, this._retry++), 30000)
+    const delay = base + Math.floor(Math.random() * base * 0.25)
     clearTimeout(this._reconnect_timer)
     this._reconnect_timer = setTimeout(() => {
       if (this._stopped) return

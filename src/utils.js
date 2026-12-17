@@ -36,4 +36,22 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
-module.exports = { normalizeContent, sha256, clampLimit, parseDate, storageStatus, sleep }
+function redactSensitive(value) {
+  if (typeof value !== 'string' || !value) return value
+  return value
+    .replace(/\b(postgres(?:ql)?:\/\/[^:/@\s]+):([^@\s]+)@/gi, '$1:[REDACTED]@')
+    .replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [REDACTED]')
+    .replace(/((?:password|passwd|pwd|token|secret)\s*[=:]\s*)([^\s,;'"&]+)/gi, '$1[REDACTED]')
+}
+
+function sanitizeError(error) {
+  if (!error) return null
+  if (typeof error === 'string') return { message: redactSensitive(error), code: null }
+  return {
+    name: error.name || 'Error',
+    message: redactSensitive(error.message || 'Unknown error'),
+    code: error.code || null
+  }
+}
+
+module.exports = { normalizeContent, sha256, clampLimit, parseDate, storageStatus, sleep, redactSensitive, sanitizeError }

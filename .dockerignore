@@ -5,10 +5,16 @@
 .env
 .env.*
 !.env.example
+!.env.home1.example
 backups
 backup
+logs
+certs
 migration
 node_modules
 data
 test
-npm-debug.log
+*.log
+*.dump
+*.pem
+*.key

@@ -1,0 +1,104 @@
+name: huya-danmu-home1
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: huya-danmu-home1:local
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 25s
+    labels:
+      - keep=true
+      - com.huya-danmu.role=collector-home1
+    networks:
+      - huya-danmu-home1-net
+    ports:
+      # 仅绑定宿主机回环地址，供香港 VPS SSH 反向隧道 (127.0.0.1:13001 -> home1 127.0.0.1:13000) 转发
+      - "127.0.0.1:${HOST_PORT:-13000}:3000"
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      HOST: ${HOST:-0.0.0.0}
+      PORT: ${PORT:-3000}
+      TZ: ${TZ:-Asia/Shanghai}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+
+      # 外部 PostgreSQL（Emby），必须显式提供，无默认密码回退
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      DATABASE_SSL: ${DATABASE_SSL:-false}
+      DATABASE_SSL_REJECT_UNAUTHORIZED: ${DATABASE_SSL_REJECT_UNAUTHORIZED:-true}
+      DATABASE_SSL_CA_PATH: ${DATABASE_SSL_CA_PATH:-}
+      DATABASE_SSL_SERVERNAME: ${DATABASE_SSL_SERVERNAME:-}
+      DATABASE_POOL_MAX: ${DATABASE_POOL_MAX:-8}
+      DATABASE_POOL_IDLE_TIMEOUT_MS: ${DATABASE_POOL_IDLE_TIMEOUT_MS:-30000}
+      DATABASE_CONNECTION_TIMEOUT_MS: ${DATABASE_CONNECTION_TIMEOUT_MS:-10000}
+      DATABASE_STATEMENT_TIMEOUT_MS: ${DATABASE_STATEMENT_TIMEOUT_MS:-15000}
+      DATABASE_QUERY_TIMEOUT_MS: ${DATABASE_QUERY_TIMEOUT_MS:-20000}
+      DATABASE_APPLICATION_NAME: ${DATABASE_APPLICATION_NAME:-huya-danmu-home1}
+      DATABASE_CONNECT_RETRIES: ${DATABASE_CONNECT_RETRIES:-10}
+      DATABASE_CONNECT_RETRY_MS: ${DATABASE_CONNECT_RETRY_MS:-2000}
+      DATABASE_CONNECT_MAX_RETRY_MS: ${DATABASE_CONNECT_MAX_RETRY_MS:-30000}
+
+      # API 鉴权令牌（生产环境必填）
+      ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:?ADMIN_API_TOKEN is required}
+      DANMU_READONLY_API_TOKEN: ${DANMU_READONLY_API_TOKEN:-}
+
+      # 房间初始化（可选，推荐通过 API / Web 页面管理）
+      HUYA_ROOM_ID: ${HUYA_ROOM_ID:-}
+      HUYA_ROOM_IDS: ${HUYA_ROOM_IDS:-}
+      LIVE_POLL_INTERVAL_SECONDS: ${LIVE_POLL_INTERVAL_SECONDS:-60}
+      STATUS_CHECK_CONCURRENCY: ${STATUS_CHECK_CONCURRENCY:-3}
+      OFFLINE_CONFIRMATIONS: ${OFFLINE_CONFIRMATIONS:-2}
+      HUYA_PROXY: ${HUYA_PROXY:-}
+      HUYA_ALLOW_INSECURE_WS: ${HUYA_ALLOW_INSECURE_WS:-false}
+
+      # 批量写入与实时事件
+      INGEST_BATCH_SIZE: ${INGEST_BATCH_SIZE:-200}
+      INGEST_FLUSH_MS: ${INGEST_FLUSH_MS:-250}
+      BIG_GIFT_THRESHOLD_HUYA_COIN: ${BIG_GIFT_THRESHOLD_HUYA_COIN:-100}
+      REALTIME_RING_SIZE: ${REALTIME_RING_SIZE:-3000}
+
+      # 本地数据与持久化 spool（不挂载远程数据库物理目录，不依赖 SMB/NFS）
+      DATA_DIR: ${DATA_DIR:-/app/data}
+      SPOOL_DIR: ${SPOOL_DIR:-/app/data/spool}
+      SPOOL_MAX_BYTES: ${SPOOL_MAX_BYTES:-2147483648}
+      SPOOL_MAX_MEMORY_EVENTS: ${SPOOL_MAX_MEMORY_EVENTS:-50000}
+      SPOOL_WARN_DEPTH: ${SPOOL_WARN_DEPTH:-5000}
+      SPOOL_WARN_AGE_MS: ${SPOOL_WARN_AGE_MS:-60000}
+      AUTO_ARCHIVE_ENABLED: ${AUTO_ARCHIVE_ENABLED:-false}
+      STORAGE_SAMPLE_MINUTES: ${STORAGE_SAMPLE_MINUTES:-60}
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+
+      # 数据保留策略（Emby 数据库）
+      HOT_RETENTION_DAYS: ${HOT_RETENTION_DAYS:-90}
+      RAW_PAYLOAD_RETENTION_DAYS: ${RAW_PAYLOAD_RETENTION_DAYS:-7}
+      MAINTENANCE_DELETE_BATCH_SIZE: ${MAINTENANCE_DELETE_BATCH_SIZE:-5000}
+
+      # 高频统计保护
+      AUDIT_FREQUENCY_MAX_CONCURRENT: ${AUDIT_FREQUENCY_MAX_CONCURRENT:-3}
+      AUDIT_FREQUENCY_CACHE_TTL_MS: ${AUDIT_FREQUENCY_CACHE_TTL_MS:-750}
+
+      # 优雅停止
+      GRACEFUL_SHUTDOWN_TIMEOUT_MS: ${GRACEFUL_SHUTDOWN_TIMEOUT_MS:-15000}
+    volumes:
+      # 持久化本地数据与 spool，防止容器重建导致积压数据丢失
+      - ${HOST_DATA_DIR:-/opt/huya-danmu/data}:/app/data
+      # 如后续启用 PostgreSQL TLS 自定义 CA，取消下方注释并将证书放到宿主机对应目录（只读挂载）
+      # - /opt/huya-danmu/certs:/app/certs:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health/ready').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+networks:
+  huya-danmu-home1-net:
+    driver: bridge

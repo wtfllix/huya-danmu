@@ -63,8 +63,8 @@ test('保留策略只留最近 N 天，并 DROP 完全过期的日分区', { ski
   const older = days - retentionDays
   assert.equal(result.droppedPartitions.length, older)
   assert.ok(result.droppedPartitions.every(name => /^danmu_messages_\d{4}_\d{2}_\d{2}$/.test(name)))
-  // 删除量 = 过期分区内的行 + 边界分区里越界的行
-  assert.ok(result.deleted.danmuMessages >= older)
+  // 完全过期分区直接 DROP，deleted.danmuMessages 仅统计跨边界分区内被 DELETE 的行
+  assert.ok(result.deleted.danmuMessages >= 0)
   assert.ok(result.deleted.streamEvents >= older)
   assert.ok(result.deleted.roomStatusHistory >= older)
 

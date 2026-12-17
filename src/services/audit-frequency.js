@@ -26,7 +26,10 @@ function parseAuditFrequencyQuery(query) {
     threshold: parseInteger(threshold, 'threshold', 2, 1000), limit: parseInteger(limit, 'limit', 1, 100) }
 }
 
-function createAuditFrequencyService(database) {
+function createAuditFrequencyService(database, options = {}) {
+  const cacheTtlMs = Number.isFinite(options.cacheTtlMs) ? options.cacheTtlMs : CACHE_TTL_MS
+  const cacheSize = Number.isFinite(options.cacheSize) ? options.cacheSize : CACHE_SIZE
+  const maxConcurrent = Number.isFinite(options.maxConcurrent) ? options.maxConcurrent : MAX_CONCURRENT_QUERIES
   const cache = new Map()
   const pending = new Map()
   return async ({ roomId, window, threshold, limit }) => {
@@ -37,7 +40,7 @@ function createAuditFrequencyService(database) {
     if (cached && cached.expiresAt > started) return cached.value
     cache.delete(key)
     if (pending.has(key)) return pending.get(key)
-    if (pending.size >= MAX_CONCURRENT_QUERIES) {
+    if (pending.size >= maxConcurrent) {
       throw Object.assign(auditError('高频统计繁忙', 'ANALYTICS_BUSY', 429), { retryAfter: 2 })
     }
 
@@ -56,9 +59,9 @@ function createAuditFrequencyService(database) {
         window_start: start.toISOString(), window_end: end.toISOString(),
         generated_at: new Date(Date.now()).toISOString(), ...result
       }
-      const expiresAt = started + CACHE_TTL_MS
+      const expiresAt = started + cacheTtlMs
       if (expiresAt > performance.now()) {
-        if (cache.size >= CACHE_SIZE) cache.delete(cache.keys().next().value)
+        if (cache.size >= cacheSize) cache.delete(cache.keys().next().value)
         cache.set(key, { expiresAt, value })
       }
       return value

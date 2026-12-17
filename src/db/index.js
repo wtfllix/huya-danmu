@@ -4,25 +4,119 @@ const crypto = require('node:crypto')
 const { Transform } = require('node:stream')
 const { Pool } = require('pg')
 const QueryStream = require('pg-query-stream')
-const { normalizeContent, sha256 } = require('../utils')
+const { normalizeContent, sha256, sanitizeError, sleep } = require('../utils')
 const { windowTopMessages } = require('./window-top-messages')
 const { auditFrequency } = require('./audit-frequency')
-const { PARTITION_NAME_PATTERN, dayBounds, messagePartitionName, parsePartitionName } = require('./partition')
+const { DAY_MS, PARTITION_NAME_PATTERN, dayBounds, messagePartitionName, parsePartitionName } = require('./partition')
 const { validIsoTime } = require('../services/live-status')
 
+const MIGRATION_LOCK_KEY = 4829173645123n
+
+function resolvePoolSsl(ssl) {
+  if (!ssl) return false
+  if (ssl === true) return { rejectUnauthorized: true }
+  return ssl
+}
+
 class Database {
-  constructor({ connectionString, ssl = false, logger = console }) {
-    this.pool = new Pool({
+  constructor({
+    connectionString,
+    ssl = false,
+    max = 8,
+    idleTimeoutMillis = 30000,
+    connectionTimeoutMillis = 10000,
+    statementTimeoutMillis = 15000,
+    queryTimeoutMillis = 20000,
+    applicationName = 'huya-danmu',
+    logger = console
+  }) {
+    this.max = max
+    const poolConfig = {
       connectionString,
-      ssl: ssl ? { rejectUnauthorized: false } : false,
-      max: 10,
-      idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 10000
-    })
+      ssl: resolvePoolSsl(ssl),
+      max,
+      idleTimeoutMillis,
+      connectionTimeoutMillis,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10000,
+      application_name: applicationName
+    }
+    if (statementTimeoutMillis > 0) poolConfig.statement_timeout = statementTimeoutMillis
+    if (queryTimeoutMillis > 0) poolConfig.query_timeout = queryTimeoutMillis
+    this.pool = new Pool(poolConfig)
     this.logger = logger
     this.ready = false
+    this.connected = false
+    this.lastConnectedAt = null
+    this.lastWriteAt = null
+    this.lastError = null
     this.partitionCache = new Set()
-    this.pool.on('error', error => this.logger.error?.({ error }, 'PostgreSQL 连接池异常'))
+    this.pool.on('error', error => {
+      const safe = sanitizeError(error)
+      this.connected = false
+      this.lastError = safe
+      this.logger.error?.({ error: safe }, 'PostgreSQL 连接池异常')
+    })
+    this.pool.on('connect', () => {
+      this.connected = true
+      this.lastConnectedAt = new Date().toISOString()
+    })
+  }
+
+  poolStats() {
+    return {
+      total: this.pool?.totalCount ?? 0,
+      idle: this.pool?.idleCount ?? 0,
+      waiting: this.pool?.waitingCount ?? 0,
+      max: this.max ?? null
+    }
+  }
+
+  async ping(timeoutMs = 3000) {
+    let timer
+    try {
+      const result = await Promise.race([
+        this.pool.query('SELECT 1'),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(Object.assign(new Error('数据库连接探活超时'), { code: 'ETIMEDOUT' })), timeoutMs)
+          timer.unref?.()
+        })
+      ])
+      if (result) {
+        this.connected = true
+        this.lastConnectedAt = new Date().toISOString()
+        this.lastError = null
+      }
+      return true
+    } catch (error) {
+      this.connected = false
+      this.lastError = sanitizeError(error)
+      return false
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  async connectWithRetry({ retries = 10, initialDelayMs = 2000, maxDelayMs = 30000 } = {}) {
+    let attempt = 0
+    while (true) {
+      try {
+        await this.pool.query('SELECT 1')
+        this.connected = true
+        this.lastConnectedAt = new Date().toISOString()
+        this.lastError = null
+        return
+      } catch (error) {
+        this.connected = false
+        this.lastError = sanitizeError(error)
+        if (attempt >= retries) throw Object.assign(new Error(this.lastError.message), { code: this.lastError.code })
+        const base = Math.min(initialDelayMs * (2 ** attempt), maxDelayMs)
+        const delay = base + Math.floor(Math.random() * Math.min(base * 0.25, 1000))
+        attempt += 1
+        this.logger.warn?.({ attempt, maxRetries: retries, delayMs: delay, error: this.lastError }, '数据库连接失败，准备退避重试')
+        await sleep(delay)
+      }
+    }
   }
 
   query(text, params) {
@@ -31,40 +125,54 @@ class Database {
 
   async migrate() {
     const migrationsDir = path.resolve(__dirname, '../../migrations')
-    await this.pool.query(`
-      CREATE TABLE IF NOT EXISTS schema_migrations (
-        version text PRIMARY KEY,
-        applied_at timestamptz NOT NULL DEFAULT now()
-      )
-    `)
-    const files = (await fs.readdir(migrationsDir))
-      .filter(file => /^\d+_.+\.sql$/.test(file))
-      .sort()
-    for (const file of files) {
-      const version = file.replace(/\.sql$/, '')
-      const applied = await this.pool.query('SELECT 1 FROM schema_migrations WHERE version = $1', [version])
-      if (applied.rowCount) continue
-      const sql = await fs.readFile(path.join(migrationsDir, file), 'utf8')
-      const client = await this.pool.connect()
-      try {
-        await client.query('BEGIN')
-        await client.query(sql)
-        await client.query(
-          `INSERT INTO schema_migrations(version) VALUES ($1) ON CONFLICT DO NOTHING`, [version]
-        )
-        await client.query('COMMIT')
-      } catch (error) {
-        await client.query('ROLLBACK')
-        throw error
-      } finally {
-        client.release()
+    const hasConnect = typeof this.pool.connect === 'function'
+    const lockClient = hasConnect ? await this.pool.connect() : this.pool
+    let locked = false
+    try {
+      if (hasConnect) {
+        await lockClient.query('SELECT pg_advisory_lock($1)', [MIGRATION_LOCK_KEY.toString()])
+        locked = true
       }
+      await lockClient.query(`
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+          version text PRIMARY KEY,
+          applied_at timestamptz NOT NULL DEFAULT now()
+        )
+      `)
+      const files = (await fs.readdir(migrationsDir))
+        .filter(file => /^\d+_.+\.sql$/.test(file))
+        .sort()
+      for (const file of files) {
+        const version = file.replace(/\.sql$/, '')
+        const applied = await lockClient.query('SELECT 1 FROM schema_migrations WHERE version = $1', [version])
+        if (applied.rowCount) continue
+        const sql = await fs.readFile(path.join(migrationsDir, file), 'utf8')
+        try {
+          await lockClient.query('BEGIN')
+          await lockClient.query(sql)
+          await lockClient.query(
+            `INSERT INTO schema_migrations(version) VALUES ($1) ON CONFLICT DO NOTHING`, [version]
+          )
+          await lockClient.query('COMMIT')
+        } catch (error) {
+          await lockClient.query('ROLLBACK').catch(() => {})
+          throw error
+        }
+      }
+      this.ready = true
+      this.connected = true
+      this.lastConnectedAt = new Date().toISOString()
+    } finally {
+      if (locked) {
+        await lockClient.query('SELECT pg_advisory_unlock($1)', [MIGRATION_LOCK_KEY.toString()]).catch(() => {})
+      }
+      if (hasConnect) lockClient.release()
     }
-    this.ready = true
   }
 
   async close() {
     this.ready = false
+    this.connected = false
     await this.pool.end()
   }
 
@@ -301,77 +409,161 @@ class Database {
 
   async insertEventBatch(events) {
     if (!events.length) return
-    const months = new Map()
+    const days = new Map()
+    const chats = []
+    const streamEvents = []
     for (const event of events) {
-      if (event.type !== 'chat') continue
-      const date = new Date(event.occurredAt)
-      months.set(`${date.getUTCFullYear()}-${date.getUTCMonth()}`, date)
+      if (event.type === 'chat') {
+        const date = new Date(event.occurredAt)
+        const key = messagePartitionName(date)
+        if (!days.has(key)) days.set(key, date)
+        chats.push(event)
+      } else {
+        streamEvents.push(event)
+      }
     }
-    for (const date of months.values()) await this.ensureMessagePartition(date)
+    for (const date of days.values()) await this.ensureMessagePartition(date)
 
     const client = await this.pool.connect()
     try {
       await client.query('BEGIN')
-      for (const event of events) {
-        if (event.type === 'chat') await this.#insertChat(client, event)
-        else await this.#insertStreamEvent(client, event)
-      }
+      if (chats.length) await this._insertChatBatch(client, chats)
+      if (streamEvents.length) await this._insertStreamEventBatch(client, streamEvents)
       await client.query('COMMIT')
+      this.connected = true
+      this.lastWriteAt = new Date().toISOString()
+      this.lastError = null
     } catch (error) {
-      await client.query('ROLLBACK')
+      await client.query('ROLLBACK').catch(() => {})
+      if (error.code && ['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', '57P01', '57P02', '57P03'].includes(error.code)) {
+        this.connected = false
+        this.lastError = sanitizeError(error)
+      }
       throw error
     } finally {
       client.release()
     }
   }
 
-  async #insertChat(client, event) {
-    const normalized = normalizeContent(event.content)
-    const hash = sha256(normalized)
+  async _insertChatBatch(client, events) {
+    const prepared = []
+    const seen = new Set()
+    for (const event of events) {
+      if (seen.has(event.ingestId)) continue
+      seen.add(event.ingestId)
+      const normalized = normalizeContent(event.content)
+      const hash = sha256(normalized)
+      prepared.push({ event, normalized, hash })
+    }
+    if (!prepared.length) return
+
     const inserted = await client.query(
       `INSERT INTO danmu_messages(
          ingest_id, room_id, session_id, source_event_id, occurred_at, received_at, time_source,
          sender_uid, sender_name, content, content_normalized, content_hash, raw_payload
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-       ON CONFLICT (ingest_id, occurred_at) DO NOTHING RETURNING ingest_id`,
-      [event.ingestId, event.roomId, event.sessionId, event.sourceEventId, event.occurredAt,
-        event.receivedAt, event.timeSource, event.senderUid, event.senderName, event.content,
-        normalized, hash, event.rawPayload || null]
+       )
+       SELECT * FROM unnest(
+         $1::uuid[], $2::uuid[], $3::uuid[], $4::text[], $5::timestamptz[], $6::timestamptz[], $7::text[],
+         $8::text[], $9::text[], $10::text[], $11::text[], $12::char(64)[], $13::jsonb[]
+       )
+       ON CONFLICT (ingest_id, occurred_at) DO NOTHING
+       RETURNING ingest_id`,
+      [
+        prepared.map(p => p.event.ingestId),
+        prepared.map(p => p.event.roomId),
+        prepared.map(p => p.event.sessionId || null),
+        prepared.map(p => p.event.sourceEventId || null),
+        prepared.map(p => p.event.occurredAt),
+        prepared.map(p => p.event.receivedAt),
+        prepared.map(p => p.event.timeSource),
+        prepared.map(p => p.event.senderUid || null),
+        prepared.map(p => p.event.senderName ?? ''),
+        prepared.map(p => p.event.content ?? ''),
+        prepared.map(p => p.normalized),
+        prepared.map(p => p.hash),
+        prepared.map(p => (p.event.rawPayload ? JSON.stringify(p.event.rawPayload) : null))
+      ]
     )
-    if (!inserted.rowCount) return
+    const insertedIds = new Set(inserted.rows.map(row => row.ingest_id))
+    const fresh = prepared.filter(p => insertedIds.has(p.event.ingestId))
+    if (!fresh.length) return
 
     await client.query(
       `INSERT INTO danmu_minute_stats(room_id, bucket_at, message_count)
-       VALUES ($1, date_trunc('minute', $2::timestamptz), 1)
+       SELECT room_id, date_trunc('minute', occurred_at) AS bucket_at, count(*)::bigint
+       FROM unnest($1::uuid[], $2::timestamptz[]) AS t(room_id, occurred_at)
+       GROUP BY room_id, bucket_at
+       ORDER BY room_id, bucket_at
        ON CONFLICT (room_id, bucket_at) DO UPDATE
-       SET message_count = danmu_minute_stats.message_count + 1`,
-      [event.roomId, event.occurredAt]
+       SET message_count = danmu_minute_stats.message_count + EXCLUDED.message_count`,
+      [fresh.map(p => p.event.roomId), fresh.map(p => p.event.occurredAt)]
     )
+
     await client.query(
       `INSERT INTO danmu_daily_stats(room_id, local_date, message_count)
-       VALUES ($1, ($2::timestamptz AT TIME ZONE 'Asia/Shanghai')::date, 1)
+       SELECT room_id, (occurred_at AT TIME ZONE 'Asia/Shanghai')::date AS local_date, count(*)::bigint
+       FROM unnest($1::uuid[], $2::timestamptz[]) AS t(room_id, occurred_at)
+       GROUP BY room_id, local_date
+       ORDER BY room_id, local_date
        ON CONFLICT (room_id, local_date) DO UPDATE
-       SET message_count = danmu_daily_stats.message_count + 1`,
-      [event.roomId, event.occurredAt]
+       SET message_count = danmu_daily_stats.message_count + EXCLUDED.message_count`,
+      [fresh.map(p => p.event.roomId), fresh.map(p => p.event.occurredAt)]
     )
-    if (normalized) {
+
+    const withContent = fresh.filter(p => p.normalized)
+    if (withContent.length) {
       await client.query(
         `INSERT INTO danmu_daily_content_counts(
            room_id, local_date, content_hash, content_normalized, representative_content, message_count
-         ) VALUES ($1, ($2::timestamptz AT TIME ZONE 'Asia/Shanghai')::date, $3, $4, $5, 1)
+         )
+         SELECT room_id, (occurred_at AT TIME ZONE 'Asia/Shanghai')::date AS local_date,
+                content_hash, min(content_normalized), min(content), count(*)::bigint
+         FROM unnest($1::uuid[], $2::timestamptz[], $3::char(64)[], $4::text[], $5::text[])
+              AS t(room_id, occurred_at, content_hash, content_normalized, content)
+         GROUP BY room_id, local_date, content_hash
+         ORDER BY room_id, local_date, content_hash
          ON CONFLICT (room_id, local_date, content_hash) DO UPDATE
-         SET message_count = danmu_daily_content_counts.message_count + 1`,
-        [event.roomId, event.occurredAt, hash, normalized, event.content]
+         SET message_count = danmu_daily_content_counts.message_count + EXCLUDED.message_count`,
+        [
+          withContent.map(p => p.event.roomId),
+          withContent.map(p => p.event.occurredAt),
+          withContent.map(p => p.hash),
+          withContent.map(p => p.normalized),
+          withContent.map(p => p.event.content ?? '')
+        ]
       )
     }
-    await client.query(`UPDATE rooms SET last_message_at = $2, updated_at = now() WHERE id = $1`, [event.roomId, event.receivedAt])
+
+    await client.query(
+      `UPDATE rooms AS r
+       SET last_message_at = GREATEST(COALESCE(r.last_message_at, latest.max_at), latest.max_at),
+           updated_at = now()
+       FROM (
+         SELECT room_id, max(received_at) AS max_at
+         FROM unnest($1::uuid[], $2::timestamptz[]) AS t(room_id, received_at)
+         GROUP BY room_id
+       ) AS latest
+       WHERE r.id = latest.room_id`,
+      [fresh.map(p => p.event.roomId), fresh.map(p => p.event.receivedAt)]
+    )
   }
 
-  async #insertStreamEvent(client, event) {
+  async _insertStreamEventBatch(client, events) {
     await client.query(
       `INSERT INTO stream_events(ingest_id, room_id, session_id, event_type, occurred_at, received_at, payload)
-       VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`,
-      [event.ingestId, event.roomId, event.sessionId, event.type, event.occurredAt, event.receivedAt, event.rawPayload]
+       SELECT * FROM unnest(
+         $1::uuid[], $2::uuid[], $3::uuid[], $4::text[], $5::timestamptz[], $6::timestamptz[], $7::jsonb[]
+       )
+       ON CONFLICT DO NOTHING`,
+      [
+        events.map(e => e.ingestId),
+        events.map(e => e.roomId),
+        events.map(e => e.sessionId || null),
+        events.map(e => e.type),
+        events.map(e => e.occurredAt),
+        events.map(e => e.receivedAt),
+        events.map(e => (e.rawPayload ? JSON.stringify(e.rawPayload) : '{}'))
+      ]
     )
   }
 
@@ -743,26 +935,89 @@ class Database {
     }
   }
 
-  async listMessagePartitionsBefore(cutoff) {
+  async databaseStorageDetails() {
+    const tablesResult = await this.query(
+      `SELECT tablename AS name,
+              pg_total_relation_size(format('%I.%I', schemaname, tablename)::regclass)::bigint AS total_bytes,
+              pg_table_size(format('%I.%I', schemaname, tablename)::regclass)::bigint AS table_bytes,
+              pg_indexes_size(format('%I.%I', schemaname, tablename)::regclass)::bigint AS index_bytes
+       FROM pg_tables
+       WHERE schemaname = 'public' AND tablename NOT LIKE 'danmu_messages_%'
+       ORDER BY total_bytes DESC, tablename ASC`
+    )
+    const partitions = await this.listMessagePartitions()
+    return {
+      tables: tablesResult.rows.map(row => ({
+        name: row.name,
+        totalBytes: Number(row.total_bytes || 0),
+        tableBytes: Number(row.table_bytes || 0),
+        indexBytes: Number(row.index_bytes || 0)
+      })),
+      partitions: partitions.map(part => ({
+        name: part.tableName,
+        granularity: part.granularity,
+        start: part.start.toISOString(),
+        end: part.end.toISOString(),
+        totalBytes: part.totalBytes,
+        estimatedRows: part.estimatedRows
+      }))
+    }
+  }
+
+  async listMessagePartitions() {
     const { rows } = await this.query(
-      `SELECT child.relname AS table_name
+      `SELECT child.relname AS table_name,
+              pg_total_relation_size(child.oid)::bigint AS total_bytes,
+              GREATEST(child.reltuples, 0)::bigint AS estimated_rows
        FROM pg_inherits
        JOIN pg_class parent ON pg_inherits.inhparent = parent.oid
        JOIN pg_class child ON pg_inherits.inhrelid = child.oid
-       WHERE parent.relname = 'danmu_messages' AND child.relname ~ '${PARTITION_NAME_PATTERN}'
+       JOIN pg_namespace ns ON ns.oid = parent.relnamespace
+       WHERE ns.nspname = 'public' AND parent.relname = 'danmu_messages' AND child.relname ~ '${PARTITION_NAME_PATTERN}'
        ORDER BY child.relname`
     )
-    const limit = new Date(cutoff).getTime()
-    return rows.filter(row => {
+    const result = []
+    for (const row of rows) {
       const parsed = parsePartitionName(row.table_name)
-      return parsed && parsed.end.getTime() <= limit
-    })
+      if (!parsed) continue
+      result.push({
+        ...parsed,
+        totalBytes: Number(row.total_bytes || 0),
+        estimatedRows: Number(row.estimated_rows || 0)
+      })
+    }
+    return result
   }
 
-  async dropMessagePartition(tableName) {
+  async listMessagePartitionsBefore(cutoff) {
+    const limit = new Date(cutoff).getTime()
+    const partitions = await this.listMessagePartitions()
+    return partitions
+      .filter(parsed => parsed.end.getTime() <= limit)
+      .map(parsed => ({ table_name: parsed.tableName }))
+  }
+
+  async dropMessagePartition(tableName, { lockTimeoutMs = 2000 } = {}) {
     if (!parsePartitionName(tableName)) throw new Error('非法分区名称')
-    await this.query(`DROP TABLE ${tableName}`)
-    this.partitionCache.delete(tableName)
+    const hasConnect = typeof this.pool.connect === 'function'
+    if (!hasConnect) {
+      await this.query(`DROP TABLE IF EXISTS "${tableName}"`)
+      this.partitionCache.delete(tableName)
+      return
+    }
+    const client = await this.pool.connect()
+    try {
+      await client.query('BEGIN')
+      await client.query(`SET LOCAL lock_timeout = '${Math.max(100, Math.floor(lockTimeoutMs))}ms'`)
+      await client.query(`DROP TABLE IF EXISTS "${tableName}"`)
+      await client.query('COMMIT')
+      this.partitionCache.delete(tableName)
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {})
+      throw error
+    } finally {
+      client.release()
+    }
   }
 
   async createArchiveRun({ rangeStart, rangeEnd }) {
@@ -803,70 +1058,205 @@ class Database {
     return rows
   }
 
-  // 保留策略：只保留最近 retentionDays 天的业务数据
-  // 1) 时间序列表按时间删除旧行（stream_events 等未分区表靠空间复用保持稳定体积）
-  // 2) 完全过期的弹幕分区直接 DROP，DROP 才会真正把磁盘空间还给系统
-  async pruneExpired(retentionDays = 30) {
-    const days = Math.max(1, Math.floor(Number(retentionDays) || 30))
-    const interval = `${days} days`
-    const deleteCount = async sql => Number((await this.query(sql, [interval])).rows[0].count)
-    const deleted = {
-      danmuMessages: await deleteCount(
-        `WITH d AS (DELETE FROM danmu_messages WHERE occurred_at < now() - $1::interval RETURNING 1)
-         SELECT count(*) AS count FROM d`
-      ),
-      streamEvents: await deleteCount(
-        `WITH d AS (DELETE FROM stream_events WHERE occurred_at < now() - $1::interval RETURNING 1)
-         SELECT count(*) AS count FROM d`
-      ),
-      roomStatusHistory: await deleteCount(
-        `WITH d AS (DELETE FROM room_status_history WHERE created_at < now() - $1::interval RETURNING 1)
-         SELECT count(*) AS count FROM d`
-      ),
-      danmuMinuteStats: await deleteCount(
-        `WITH d AS (DELETE FROM danmu_minute_stats WHERE bucket_at < now() - $1::interval RETURNING 1)
-         SELECT count(*) AS count FROM d`
-      ),
-      storageSnapshots: await deleteCount(
-        `WITH d AS (DELETE FROM storage_snapshots WHERE sampled_at < now() - $1::interval RETURNING 1)
-         SELECT count(*) AS count FROM d`
-      ),
-      danmuDailyStats: await deleteCount(
-        `WITH d AS (DELETE FROM danmu_daily_stats
-          WHERE local_date < (now() AT TIME ZONE 'Asia/Shanghai')::date - $1::interval RETURNING 1)
-         SELECT count(*) AS count FROM d`
-      ),
-      danmuDailyTopMessages: await deleteCount(
-        `WITH d AS (DELETE FROM danmu_daily_top_messages
-          WHERE local_date < (now() AT TIME ZONE 'Asia/Shanghai')::date - $1::interval RETURNING 1)
-         SELECT count(*) AS count FROM d`
+  async _batchDeleteByCtid(tableName, whereSql, params, batchSize) {
+    let total = 0
+    while (true) {
+      const limitParam = params.length + 1
+      const { rows } = await this.query(
+        `WITH doomed AS (
+           SELECT ctid FROM "${tableName}" WHERE ${whereSql} LIMIT $${limitParam}
+         ), deleted AS (
+           DELETE FROM "${tableName}" WHERE ctid IN (SELECT ctid FROM doomed) RETURNING 1
+         )
+         SELECT count(*)::bigint AS count FROM deleted`,
+        [...params, batchSize]
       )
+      const removed = Number(rows[0]?.count || 0)
+      total += removed
+      if (removed < batchSize) break
     }
-
-    const cutoff = new Date(Date.now() - days * 86400000)
-    const droppedPartitions = []
-    for (const partition of await this.listMessagePartitionsBefore(cutoff)) {
-      await this.dropMessagePartition(partition.table_name)
-      droppedPartitions.push(partition.table_name)
-    }
-
-    return { retentionDays: days, deleted, droppedPartitions }
+    return total
   }
 
-  async runMaintenance(rawPayloadRetentionDays = 30, retentionDays = 30) {
-    const clearedPayloads = await this.query(
-      `UPDATE danmu_messages SET raw_payload = NULL
-       WHERE raw_payload IS NOT NULL AND occurred_at < now() - ($1::text || ' days')::interval`,
-      [rawPayloadRetentionDays]
-    )
-    const clearedWorkingCounts = await this.query(
-      `DELETE FROM danmu_daily_content_counts WHERE local_date <
-       (now() AT TIME ZONE 'Asia/Shanghai')::date - 7`
-    )
-    const pruned = await this.pruneExpired(retentionDays)
+  async _batchClearRawPayload(tableName, cutoffIso, batchSize) {
+    let total = 0
+    while (true) {
+      const { rows } = await this.query(
+        `WITH doomed AS (
+           SELECT ctid FROM "${tableName}"
+           WHERE raw_payload IS NOT NULL AND occurred_at < $1::timestamptz
+           LIMIT $2
+         ), updated AS (
+           UPDATE "${tableName}" SET raw_payload = NULL
+           WHERE ctid IN (SELECT ctid FROM doomed)
+           RETURNING 1
+         )
+         SELECT count(*)::bigint AS count FROM updated`,
+        [cutoffIso, batchSize]
+      )
+      const updated = Number(rows[0]?.count || 0)
+      total += updated
+      if (updated < batchSize) break
+    }
+    return total
+  }
+
+  // 保留策略：只保留最近 retentionDays 天的业务数据
+  // 1) 优先直接 DROP 完全过期的弹幕分区（避免无谓的 DELETE 与 WAL 膨胀）
+  // 2) 仅对跨越保留边界的分区执行分批 DELETE
+  // 3) 其余未分区时间序列表按时间分批 DELETE
+  async pruneExpired(retentionDays = 90, { now = new Date(), batchSize = 5000, dryRun = false } = {}) {
+    const days = Math.max(1, Math.floor(Number(retentionDays) || 90))
+    const batch = Math.max(100, Math.floor(Number(batchSize) || 5000))
+    const nowDate = now instanceof Date ? now : new Date(now)
+    const cutoff = new Date(nowDate.getTime() - days * DAY_MS)
+    const cutoffIso = cutoff.toISOString()
+    const cutoffMs = cutoff.getTime()
+    const shanghaiCutoffDate = new Intl.DateTimeFormat('sv-SE', {
+      timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit'
+    }).format(cutoff)
+
+    const partitions = await this.listMessagePartitions()
+    const expiredPartitions = []
+    const boundaryPartitions = []
+    const retainedPartitions = []
+    for (const part of partitions) {
+      if (part.end.getTime() <= cutoffMs) expiredPartitions.push(part)
+      else if (part.start.getTime() < cutoffMs) boundaryPartitions.push(part)
+      else retainedPartitions.push(part)
+    }
+
+    if (dryRun) {
+      const countQuery = async (sql, params) => Number((await this.query(sql, params)).rows[0]?.count || 0)
+      const boundaryDetails = []
+      let boundaryRows = 0
+      for (const part of boundaryPartitions) {
+        const rows = await countQuery(
+          `SELECT count(*)::bigint AS count FROM "${part.tableName}" WHERE occurred_at < $1::timestamptz`,
+          [cutoffIso]
+        )
+        boundaryRows += rows
+        boundaryDetails.push({
+          tableName: part.tableName,
+          granularity: part.granularity,
+          start: part.start.toISOString(),
+          end: part.end.toISOString(),
+          rowsToDelete: rows
+        })
+      }
+      return {
+        dryRun: true,
+        retentionDays: days,
+        cutoffAt: cutoffIso,
+        shanghaiCutoffDate,
+        plannedDropPartitions: expiredPartitions.map(part => ({
+          tableName: part.tableName,
+          granularity: part.granularity,
+          start: part.start.toISOString(),
+          end: part.end.toISOString(),
+          totalBytes: part.totalBytes,
+          estimatedRows: part.estimatedRows
+        })),
+        boundaryPartitions: boundaryDetails,
+        retainedPartitionCount: retainedPartitions.length,
+        estimatedDeleteCounts: {
+          danmuMessagesBoundary: boundaryRows,
+          streamEvents: await countQuery(`SELECT count(*)::bigint AS count FROM stream_events WHERE occurred_at < $1::timestamptz`, [cutoffIso]),
+          roomStatusHistory: await countQuery(`SELECT count(*)::bigint AS count FROM room_status_history WHERE created_at < $1::timestamptz`, [cutoffIso]),
+          danmuMinuteStats: await countQuery(`SELECT count(*)::bigint AS count FROM danmu_minute_stats WHERE bucket_at < $1::timestamptz`, [cutoffIso]),
+          storageSnapshots: await countQuery(`SELECT count(*)::bigint AS count FROM storage_snapshots WHERE sampled_at < $1::timestamptz`, [cutoffIso]),
+          danmuDailyStats: await countQuery(`SELECT count(*)::bigint AS count FROM danmu_daily_stats WHERE local_date < $1::date`, [shanghaiCutoffDate]),
+          danmuDailyTopMessages: await countQuery(`SELECT count(*)::bigint AS count FROM danmu_daily_top_messages WHERE local_date < $1::date`, [shanghaiCutoffDate])
+        }
+      }
+    }
+
+    const droppedPartitions = []
+    for (const part of expiredPartitions) {
+      await this.dropMessagePartition(part.tableName)
+      droppedPartitions.push(part.tableName)
+    }
+
+    let boundaryDeleted = 0
+    for (const part of boundaryPartitions) {
+      boundaryDeleted += await this._batchDeleteByCtid(part.tableName, 'occurred_at < $1::timestamptz', [cutoffIso], batch)
+    }
+
+    const deleted = {
+      danmuMessages: boundaryDeleted,
+      streamEvents: await this._batchDeleteByCtid('stream_events', 'occurred_at < $1::timestamptz', [cutoffIso], batch),
+      roomStatusHistory: await this._batchDeleteByCtid('room_status_history', 'created_at < $1::timestamptz', [cutoffIso], batch),
+      danmuMinuteStats: await this._batchDeleteByCtid('danmu_minute_stats', 'bucket_at < $1::timestamptz', [cutoffIso], batch),
+      storageSnapshots: await this._batchDeleteByCtid('storage_snapshots', 'sampled_at < $1::timestamptz', [cutoffIso], batch),
+      danmuDailyStats: await this._batchDeleteByCtid('danmu_daily_stats', 'local_date < $1::date', [shanghaiCutoffDate], batch),
+      danmuDailyTopMessages: await this._batchDeleteByCtid('danmu_daily_top_messages', 'local_date < $1::date', [shanghaiCutoffDate], batch)
+    }
+
     return {
-      clearedPayloads: clearedPayloads.rowCount,
-      clearedWorkingCounts: clearedWorkingCounts.rowCount,
+      retentionDays: days,
+      cutoffAt: cutoffIso,
+      deleted,
+      droppedPartitions,
+      boundaryPartitions: boundaryPartitions.map(part => part.tableName)
+    }
+  }
+
+  async runMaintenance(rawPayloadRetentionDays = 7, retentionDays = 90, { now = new Date(), batchSize = 5000, dryRun = false } = {}) {
+    const nowDate = now instanceof Date ? now : new Date(now)
+    const rawDays = Math.max(1, Math.floor(Number(rawPayloadRetentionDays) || 7))
+    const batch = Math.max(100, Math.floor(Number(batchSize) || 5000))
+    const rawCutoff = new Date(nowDate.getTime() - rawDays * DAY_MS)
+    const rawCutoffIso = rawCutoff.toISOString()
+    const workingCutoffDate = new Intl.DateTimeFormat('sv-SE', {
+      timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit'
+    }).format(new Date(nowDate.getTime() - 7 * DAY_MS))
+
+    // 先裁剪/DROP 过期分区，避免对即将删除的分区重复执行 raw_payload UPDATE
+    const pruned = await this.pruneExpired(retentionDays, { now: nowDate, batchSize: batch, dryRun })
+    const partitions = await this.listMessagePartitions()
+    const droppedSet = new Set(dryRun ? pruned.plannedDropPartitions.map(p => p.tableName) : pruned.droppedPartitions)
+    const rawCandidatePartitions = partitions.filter(
+      part => !droppedSet.has(part.tableName) && part.start.getTime() < rawCutoff.getTime()
+    )
+
+    if (dryRun) {
+      let rawPayloadRows = 0
+      for (const part of rawCandidatePartitions) {
+        const { rows } = await this.query(
+          `SELECT count(*)::bigint AS count FROM "${part.tableName}"
+           WHERE raw_payload IS NOT NULL AND occurred_at < $1::timestamptz`,
+          [rawCutoffIso]
+        )
+        rawPayloadRows += Number(rows[0]?.count || 0)
+      }
+      const workingRows = Number((await this.query(
+        `SELECT count(*)::bigint AS count FROM danmu_daily_content_counts WHERE local_date < $1::date`,
+        [workingCutoffDate]
+      )).rows[0]?.count || 0)
+      return {
+        dryRun: true,
+        rawPayloadRetentionDays: rawDays,
+        rawPayloadCutoffAt: rawCutoffIso,
+        estimatedRawPayloadsToClear: rawPayloadRows,
+        estimatedWorkingCountsToDelete: workingRows,
+        pruned
+      }
+    }
+
+    let clearedPayloads = 0
+    for (const part of rawCandidatePartitions) {
+      clearedPayloads += await this._batchClearRawPayload(part.tableName, rawCutoffIso, batch)
+    }
+    const clearedWorkingCounts = await this._batchDeleteByCtid(
+      'danmu_daily_content_counts',
+      'local_date < $1::date',
+      [workingCutoffDate],
+      batch
+    )
+    return {
+      rawPayloadRetentionDays: rawDays,
+      clearedPayloads,
+      clearedWorkingCounts,
       pruned
     }
   }
