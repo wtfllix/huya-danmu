@@ -90,6 +90,8 @@ function loadConfig() {
     databaseConnectMaxRetryMs: integer('DATABASE_CONNECT_MAX_RETRY_MS', 30000, 1000),
     apiToken: process.env.ADMIN_API_TOKEN || '',
     readonlyApiToken: process.env.DANMU_READONLY_API_TOKEN || '',
+    siteApiToken: process.env.DANMU_SITE_API_TOKEN || '',
+    siteRoomId: process.env.DANMU_SITE_ROOM_UUID || '',
     alertWebhookUrl: process.env.ALERT_WEBHOOK_URL || '',
     initialRoomId,
     initialRoomIds,

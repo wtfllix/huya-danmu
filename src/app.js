@@ -13,6 +13,24 @@ const REALTIME_TOP_CACHE_TTL_MS = 5_000
 const HISTORY_ROUTE = '/api/v1/rooms/:id/messages'
 const AUDIT_FREQUENCY_ROUTE = '/api/v1/analytics/audit-frequency'
 const AUDIT_READ_ROUTES = new Set([HISTORY_ROUTE, AUDIT_FREQUENCY_ROUTE])
+const SITE_ROOMS = '/api/v1/rooms'
+const SITE_ROOM_ROUTES = new Set([
+  HISTORY_ROUTE, '/api/v1/rooms/:id/live-status', '/api/v1/rooms/:id/sessions', '/api/v1/rooms/:id/events'
+])
+const SITE_ANALYTICS = new Set([
+  'message-counts', 'top-messages', 'window-top-messages', 'realtime-top-messages', 'session-top-messages'
+].map(name => '/api/v1/analytics/' + name))
+
+function siteReadAllowed(request, roomId) {
+  const route = request.routeOptions.url
+  if (route === SITE_ROOMS) return true
+  if (SITE_ANALYTICS.has(route)) return request.query.room_id === roomId
+  if (!SITE_ROOM_ROUTES.has(route) || request.params.id !== roomId) return false
+  // Public panel and studio only bootstrap the latest 30 messages.
+  return route !== HISTORY_ROUTE ||
+    (request.query.limit === '30' && Object.keys(request.query).length === 1)
+}
+
 const auditLogging = {
   logSerializers: {
     req(request) {
@@ -31,6 +49,15 @@ function buildApp({ config, database, detector, supervisor, spool, storage, arch
   const adminToken = config.apiToken?.trim()
   const readonlyToken = config.readonlyApiToken?.trim()
   if (adminToken && adminToken === readonlyToken) throw new Error('管理令牌和只读令牌必须不同')
+  const siteToken = config.siteApiToken?.trim()
+  const siteRoomId = config.siteRoomId?.trim().toLowerCase()
+  if (siteToken || siteRoomId) {
+    if (!siteToken || siteToken.length < 32 || siteToken === adminToken || siteToken === readonlyToken ||
+        !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(siteRoomId || '')) {
+      throw new Error('主站需配置独立的至少 32 字符令牌及有效的房间 UUID')
+    }
+  }
+  const siteDigest = siteToken ? tokenDigest(siteToken) : null
   const adminDigest = adminToken ? tokenDigest(adminToken) : null
   const readonlyDigest = readonlyToken ? tokenDigest(readonlyToken) : null
   const app = Fastify({ logger: loggerOptions || { level: config.logLevel }, trustProxy: Boolean(config.trustProxy) })
@@ -108,14 +135,20 @@ function buildApp({ config, database, detector, supervisor, spool, storage, arch
     prefix: '/'
   })
 
+  app.decorateRequest('siteRoomId', null)
   app.addHook('onRequest', async request => {
     const route = request.routeOptions.url
     if (!route?.startsWith('/api/') && !request.url.startsWith('/api/')) return
     const auditRoute = AUDIT_READ_ROUTES.has(route)
-    if (!adminDigest && !readonlyDigest && config.env !== 'production' && !auditRoute) return
+    if (!adminDigest && !readonlyDigest && !siteDigest && config.env !== 'production' && !auditRoute) return
     const authorization = request.headers.authorization || ''
     const digest = tokenDigest(authorization.replace(/^Bearer\s+/i, ''))
     if (adminDigest && timingSafeEqual(digest, adminDigest)) return
+    if (siteDigest && timingSafeEqual(digest, siteDigest) && /^Bearer\s+/i.test(authorization) &&
+        request.method === 'GET' && siteReadAllowed(request, siteRoomId)) {
+      request.siteRoomId = siteRoomId
+      return
+    }
     if (readonlyDigest && timingSafeEqual(digest, readonlyDigest) && /^Bearer\s+/i.test(authorization) &&
         request.method === 'GET' && auditRoute) return
     throw Object.assign(new Error('未授权'), { statusCode: 401 })
@@ -189,7 +222,15 @@ function buildApp({ config, database, detector, supervisor, spool, storage, arch
     reply.type('text/plain; version=0.0.4').send(`${lines.join('\n')}\n`)
   })
 
-  app.get('/api/v1/rooms', async () => {
+  app.get(SITE_ROOMS, async request => {
+    if (request.siteRoomId) {
+      const room = await database.getRoom(request.siteRoomId)
+      if (!room || room.id !== request.siteRoomId) return []
+      const { id, external_room_id, anchor_name, runtime_status, last_checked_at, last_message_at, metadata } = room
+      const { title, category, liveStatus } = metadata || {}
+      return [{ id, external_room_id, anchor_name, runtime_status, last_checked_at, last_message_at,
+        metadata: { title, category, liveStatus } }]
+    }
     const rooms = await database.listRooms()
     return rooms.map(room => ({
       ...room,
