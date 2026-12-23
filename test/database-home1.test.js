@@ -277,3 +277,58 @@ test('health/ready checks DB ping and system/status enforces admin-only access',
   assert.equal(previewRes.statusCode, 200)
   assert.deepEqual(previewRes.json(), { dryRun: true, rawDays: 7, hotDays: 90 })
 })
+
+test('insertEventBatch strips NUL bytes before Postgres text/jsonb writes', async () => {
+  const queries = []
+  const fakeClient = {
+    async query(sql, params) {
+      queries.push({ sql: sql.trim(), params })
+      if (sql.includes('INSERT INTO danmu_messages')) {
+        return { rows: [{ ingest_id: '00000000-0000-0000-0000-0000000000aa' }] }
+      }
+      return { rows: [], rowCount: 0 }
+    },
+    release() {}
+  }
+  const db = Object.assign(Object.create(Database.prototype), {
+    pool: { connect: async () => fakeClient, query: fakeClient.query },
+    logger: { info() {}, warn() {}, error() {} },
+    partitionCache: new Set(),
+    ensureMessagePartition: async () => {}
+  })
+  const dirty = 'bad\u0000text'
+  await db.insertEventBatch([
+    {
+      type: 'chat',
+      ingestId: '00000000-0000-0000-0000-0000000000aa',
+      roomId: 'r1',
+      sessionId: 's1',
+      occurredAt: '2026-12-23T11:00:13.281Z',
+      receivedAt: '2026-12-23T11:00:13.281Z',
+      timeSource: 'received',
+      senderUid: 'u\u00001',
+      senderName: 'nick\u0000',
+      content: dirty,
+      rawPayload: { content: dirty, nested: [{ name: 'x\u0000' }] }
+    },
+    {
+      type: 'gift',
+      ingestId: '00000000-0000-0000-0000-0000000000bb',
+      roomId: 'r1',
+      occurredAt: '2026-12-23T11:00:14.000Z',
+      receivedAt: '2026-12-23T11:00:14.000Z',
+      rawPayload: { gift: { name: 'g\u0000' } }
+    }
+  ])
+  for (const { params } of queries) {
+    for (const value of params || []) {
+      const rendered = Array.isArray(value) ? JSON.stringify(value) : String(value)
+      assert.ok(!rendered.includes('\u0000'), `NUL leaked into SQL params: ${rendered}`)
+    }
+  }
+  const chatInsert = queries.find(q => q.sql.includes('INSERT INTO danmu_messages'))
+  assert.equal(chatInsert.params[9][0], 'badtext')
+  assert.equal(chatInsert.params[8][0], 'nick')
+  const streamInsert = queries.find(q => q.sql.includes('INSERT INTO stream_events'))
+  assert.equal(streamInsert.params[6][0], '{"gift":{"name":"g"}}')
+})

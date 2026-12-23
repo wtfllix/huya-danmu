@@ -4,7 +4,7 @@ const crypto = require('node:crypto')
 const { Transform } = require('node:stream')
 const { Pool } = require('pg')
 const QueryStream = require('pg-query-stream')
-const { normalizeContent, sha256, sanitizeError, sleep } = require('../utils')
+const { normalizeContent, sanitizePgText, sanitizePgJson, sha256, sanitizeError, sleep } = require('../utils')
 const { windowTopMessages } = require('./window-top-messages')
 const { auditFrequency } = require('./audit-frequency')
 const { DAY_MS, PARTITION_NAME_PATTERN, dayBounds, messagePartitionName, parsePartitionName } = require('./partition')
@@ -451,9 +451,10 @@ class Database {
     for (const event of events) {
       if (seen.has(event.ingestId)) continue
       seen.add(event.ingestId)
-      const normalized = normalizeContent(event.content)
+      const content = sanitizePgText(event.content ?? '')
+      const normalized = normalizeContent(content)
       const hash = sha256(normalized)
-      prepared.push({ event, normalized, hash })
+      prepared.push({ event, content, normalized, hash })
     }
     if (!prepared.length) return
 
@@ -476,12 +477,12 @@ class Database {
         prepared.map(p => p.event.occurredAt),
         prepared.map(p => p.event.receivedAt),
         prepared.map(p => p.event.timeSource),
-        prepared.map(p => p.event.senderUid || null),
-        prepared.map(p => p.event.senderName ?? ''),
-        prepared.map(p => p.event.content ?? ''),
+        prepared.map(p => (p.event.senderUid ? sanitizePgText(p.event.senderUid) : null)),
+        prepared.map(p => sanitizePgText(p.event.senderName ?? '')),
+        prepared.map(p => p.content),
         prepared.map(p => p.normalized),
         prepared.map(p => p.hash),
-        prepared.map(p => (p.event.rawPayload ? JSON.stringify(p.event.rawPayload) : null))
+        prepared.map(p => (p.event.rawPayload ? JSON.stringify(sanitizePgJson(p.event.rawPayload)) : null))
       ]
     )
     const insertedIds = new Set(inserted.rows.map(row => row.ingest_id))
@@ -529,7 +530,7 @@ class Database {
           withContent.map(p => p.event.occurredAt),
           withContent.map(p => p.hash),
           withContent.map(p => p.normalized),
-          withContent.map(p => p.event.content ?? '')
+          withContent.map(p => p.content)
         ]
       )
     }
@@ -562,7 +563,7 @@ class Database {
         events.map(e => e.type),
         events.map(e => e.occurredAt),
         events.map(e => e.receivedAt),
-        events.map(e => (e.rawPayload ? JSON.stringify(e.rawPayload) : '{}'))
+        events.map(e => (e.rawPayload ? JSON.stringify(sanitizePgJson(e.rawPayload)) : '{}'))
       ]
     )
   }

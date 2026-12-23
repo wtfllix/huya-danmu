@@ -171,3 +171,61 @@ test('bounds outstanding appends while the writer is blocked', async t => {
   assert.equal(spool.metrics.rejected, 1)
   assert.equal(spool.metrics.processed, 1)
 })
+
+test('spool isolates poison data-error event and keeps draining the rest', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'huya-spool-poison-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  const processed = []
+  const poisonError = Object.assign(new Error('invalid byte sequence for encoding "UTF8": 0x00'), { code: '22021' })
+  const spool = new DurableSpool({
+    directory: dir,
+    batchSize: 10,
+    flushMs: 60000,
+    processBatch: async batch => {
+      if (batch.some(item => item.ingestId === 'poison')) throw poisonError
+      processed.push(...batch.map(item => item.ingestId))
+    },
+    logger: { info() {}, warn() {}, error() {} }
+  })
+  await spool.start()
+  await spool.enqueue({ ingestId: 'ok-1', roomId: 'r1' })
+  await spool.enqueue({ ingestId: 'poison', roomId: 'r1' })
+  await spool.enqueue({ ingestId: 'ok-2', roomId: 'r1' })
+  await spool.drain({ force: true })
+  await spool.drain({ force: true })
+  assert.deepEqual(processed, ['ok-1', 'ok-2'])
+  assert.equal(spool.depth, 0)
+  assert.equal(spool.metrics.poisoned, 1)
+  assert.equal(spool.retryMs, 1000)
+  const corrupt = await fs.readFile(path.join(dir, 'corrupt.ndjson'), 'utf8')
+  assert.ok(corrupt.includes('"ingestId":"poison"'))
+  assert.ok(corrupt.includes('22021'))
+  assert.equal(await fs.readFile(path.join(dir, 'pending.ndjson'), 'utf8'), '')
+  await spool.stop()
+})
+
+test('spool does not clear queue when a large batch fails data errors systemically', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'huya-spool-systemic-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  let calls = 0
+  const spool = new DurableSpool({
+    directory: dir,
+    batchSize: 20,
+    flushMs: 60000,
+    processBatch: async () => {
+      calls += 1
+      throw Object.assign(new Error('invalid byte sequence for encoding "UTF8": 0x00'), { code: '22021' })
+    },
+    logger: { info() {}, warn() {}, error() {} }
+  })
+  await spool.start()
+  for (let i = 0; i < 12; i += 1) {
+    await spool.enqueue({ ingestId: `id-${i}`, roomId: 'r1' })
+  }
+  await spool.drain({ force: true })
+  assert.equal(spool.depth, 12)
+  assert.equal(spool.metrics.poisoned, 0)
+  assert.equal(spool.metrics.failures, 1)
+  await assert.rejects(() => fs.access(path.join(dir, 'corrupt.ndjson')))
+  await spool.stop({ drain: false })
+})

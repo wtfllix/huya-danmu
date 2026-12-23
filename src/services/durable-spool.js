@@ -7,6 +7,14 @@ const { sanitizeError } = require('../utils')
 
 const DEFAULT_MAX_BYTES = 2 * 1024 * 1024 * 1024 // 2 GiB
 const DEFAULT_MAX_MEMORY_EVENTS = 50000
+// 单条记录必然失败的 PostgreSQL 数据类错误（如 22021 非法字节序列），需要隔离毒丸而不是整队列重试
+const POISON_ERROR_CODES = new Set(['22021', '22P02', '22007', '22003', '22001', '23502', '23514'])
+// 大批量全部失败视为系统性数据故障（如表结构/约束不匹配），不得清空队列
+const SYSTEMIC_BATCH_MIN = 10
+
+function isPoisonError(error) {
+  return POISON_ERROR_CODES.has(String(error?.code ?? ''))
+}
 
 async function safeFileSize(filePath) {
   try {
@@ -105,6 +113,7 @@ class DurableSpool {
       failures: 0,
       rejected: 0,
       corruptLines: 0,
+      poisoned: 0,
       lastBatchDurationMs: 0,
       lastSuccessAt: null,
       lastFailureAt: null,
@@ -197,6 +206,69 @@ class DurableSpool {
     await fs.appendFile(this.corruptFile, line + '\n')
     this.metrics.corruptLines += 1
     this.logger.warn?.({ corruptFile: this.corruptFile }, '已隔离损坏的 spool 行')
+  }
+
+  async #quarantineEvent(event, error) {
+    const record = {
+      quarantinedAt: new Date().toISOString(),
+      error: sanitizeError(error),
+      event
+    }
+    await fs.appendFile(this.corruptFile, JSON.stringify(record) + '\n')
+    this.metrics.corruptLines += 1
+    this.metrics.poisoned += 1
+    this.logger.warn?.(
+      { ingestId: event?.ingestId, error: sanitizeError(error), corruptFile: this.corruptFile },
+      '已隔离无法写入的 spool 事件'
+    )
+  }
+
+  // 批量写入因数据类错误失败时，逐条重试：能写的写入，必错的隔离，瞬时错误交回退避重试。
+  async #isolatePoison(batch, indices) {
+    const succeeded = []
+    const failed = []
+    let transientError = null
+    for (let i = 0; i < batch.length; i += 1) {
+      const event = batch[i]
+      try {
+        await this.processBatch([event])
+        succeeded.push({ index: indices[i], event })
+      } catch (error) {
+        if (isPoisonError(error)) {
+          failed.push({ index: indices[i], event, error })
+        } else {
+          transientError = error
+          break
+        }
+      }
+    }
+    const systemic = !transientError && batch.length >= SYSTEMIC_BATCH_MIN &&
+      succeeded.length === 0 && failed.length >= SYSTEMIC_BATCH_MIN
+    if (systemic) return { handled: false, error: failed[failed.length - 1].error, processed: 0, poisoned: 0 }
+
+    const quarantined = transientError ? [] : failed
+    const removed = succeeded.concat(quarantined)
+    if (removed.length) {
+      const ordered = [...removed].sort((a, b) => b.index - a.index)
+      for (const item of ordered) this.queue.splice(item.index, 1)
+      this.dirty = true
+      this.batchesSinceCompact += 1
+      for (const item of quarantined) await this.#quarantineEvent(item.event, item.error)
+      if (this.queue.length === 0 || this.batchesSinceCompact >= this.compactEvery) {
+        await this.rewritePending()
+      }
+    }
+    if (transientError) {
+      this.metrics.processed += succeeded.length
+      return { handled: false, error: transientError, processed: succeeded.length, poisoned: 0 }
+    }
+    this.metrics.processed += succeeded.length
+    this.metrics.lastSuccessAt = new Date().toISOString()
+    this.metrics.lastError = null
+    this.retryMs = 1000
+    this.nextRetryAt = 0
+    this.replaying = this.depth > 0
+    return { handled: true, processed: succeeded.length, poisoned: quarantined.length }
   }
 
   async #promoteOverflow() {
@@ -312,6 +384,8 @@ class DurableSpool {
     if (!force && this.nextRetryAt > Date.now()) return
     this.processing = true
     const startedAt = Date.now()
+    let batch = null
+    let indices = null
     try {
       if (!this.queue.length && this.overflowCount) {
         this.writeChain = this.writeChain.catch(() => {}).then(() => this.#promoteOverflow())
@@ -321,7 +395,7 @@ class DurableSpool {
         this.replaying = false
         return
       }
-      const { batch, indices } = selectFairBatch(this.queue, this.batchSize)
+      ;({ batch, indices } = selectFairBatch(this.queue, this.batchSize))
       await this.processBatch(batch)
       this.metrics.processed += batch.length
       this.metrics.lastSuccessAt = new Date().toISOString()
@@ -345,6 +419,18 @@ class DurableSpool {
       this.nextRetryAt = 0
       if (this.depth === 0) this.replaying = false
     } catch (error) {
+      if (batch && isPoisonError(error)) {
+        const isolated = await this.#isolatePoison(batch, indices)
+        if (isolated.handled) {
+          this.logger.warn?.(
+            { processed: isolated.processed, poisoned: isolated.poisoned, queueDepth: this.depth },
+            '已隔离毒丸事件并继续消费'
+          )
+          return
+        }
+        if (isolated.processed > 0) this.dirty = true
+        error = isolated.error || error
+      }
       const safe = sanitizeError(error)
       this.metrics.failures += 1
       this.metrics.lastFailureAt = new Date().toISOString()

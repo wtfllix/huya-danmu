@@ -1,7 +1,26 @@
 const crypto = require('node:crypto')
 
+// PostgreSQL 的 text/jsonb 不接受 NUL 字节；虎牙推送里的二进制脏数据会触发 22021
+function sanitizePgText(value) {
+  if (value === null || value === undefined) return value
+  return String(value).replace(/\u0000/g, '')
+}
+
+function sanitizePgJson(value) {
+  if (typeof value === 'string') return sanitizePgText(value)
+  if (Array.isArray(value)) return value.map(sanitizePgJson)
+  if (value && typeof value === 'object') {
+    const result = {}
+    for (const [key, item] of Object.entries(value)) {
+      result[sanitizePgText(key)] = sanitizePgJson(item)
+    }
+    return result
+  }
+  return value
+}
+
 function normalizeContent(content) {
-  return String(content ?? '').trim().normalize('NFC')
+  return sanitizePgText(String(content ?? '')).trim().normalize('NFC')
 }
 
 function sha256(value) {
@@ -54,4 +73,4 @@ function sanitizeError(error) {
   }
 }
 
-module.exports = { normalizeContent, sha256, clampLimit, parseDate, storageStatus, sleep, redactSensitive, sanitizeError }
+module.exports = { normalizeContent, sanitizePgText, sanitizePgJson, sha256, clampLimit, parseDate, storageStatus, sleep, redactSensitive, sanitizeError }
